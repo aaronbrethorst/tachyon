@@ -17,7 +17,7 @@ memmap2 = "0.9"
 unicode-normalization = "0.1"
 flate2 = "1"
 zstd = { version = "0.14", default-features = false }
-mimalloc = { version = "0.1", optional = true, default-features = false }
+mimalloc = { version = "3.7", optional = true, default-features = false }
 
 [features]
 # Optional mimalloc allocator; off by default
