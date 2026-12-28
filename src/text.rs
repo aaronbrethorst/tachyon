@@ -1466,10 +1466,14 @@ pub enum PostcodeMode {
     Co,
     /// United States (grid numbers `N162W19361`, half numbers `1426 1/2`, lettered streets `428 M St NW`)
     Us,
+    /// Argentina (postcodes that begin with the province's letter: `B1650`, `C1408AAZ`)
+    Ar,
+    /// Bolivia, Ecuador, Guyana, Peru, Venezuela (lettered house numbers: `N36-04`, `Oe5-551`, `F-12`, `MZ 37`, `Lote 7`)
+    Andes,
 }
 
 impl PostcodeMode {
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 16;
 
     #[inline]
     pub fn from_cc(cc: &str) -> Self {
@@ -1486,6 +1490,8 @@ impl PostcodeMode {
             "mx" => Self::Mx,
             "co" => Self::Co,
             "us" => Self::Us,
+            "ar" => Self::Ar,
+            "bo" | "ec" | "gy" | "pe" | "ve" => Self::Andes,
             "ba" | "hr" | "me" | "mk" | "rs" => Self::Bb,
             _ => Self::Default,
         }
@@ -1693,14 +1699,35 @@ pub fn is_no_number(q: &str) -> bool {
 /// Whether a number of `Parsed::nums` without leading digits is a house number ("ev148", "бл19", "block4", "e13")
 /// and not a postcode shape ("mlh9064", "ec3r7lp").
 pub fn is_text_house_number(q: &str) -> bool {
-    let labelled =
-        ["ev", "бл", "block", "mz", "lote"].iter().any(|l| q.strip_prefix(l).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit())));
+    let labelled = ["ev", "бл", "block", "mz", "lote", "lot", "lt", "local", "km"]
+        .iter()
+        .any(|l| q.strip_prefix(l).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit())));
     labelled || is_lettered_num(q) || is_no_number(q) || is_grid_num(q)
+}
+
+/// An Argentine postcode since 1998: the letter of the province, the old four digits and often three letters for the block.
+fn is_ar_postcode(t: &str) -> bool {
+    let b = t.as_bytes();
+    matches!(b.len(), 5 | 8)
+        && b[0].is_ascii_alphabetic()
+        && b[1..5].iter().all(u8::is_ascii_digit)
+        && b[5..].iter().all(u8::is_ascii_alphabetic)
+}
+
+/// A house number that begins with a letter ("N36-04", "Oe5-551", "F-12", "C41"), normalised.
+fn andean_num(t: &str) -> Option<String> {
+    let norm = crate::build::norm_num(t);
+    let plain = t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    (plain && (is_lettered_num(&norm) || is_grid_num(&norm))).then_some(norm)
 }
 
 /// A rural house number of the American Midwest, normalised: its direction and distance from the origin of the county's
 /// grid ("n9602", "w55n779").
 fn is_grid_num(q: &str) -> bool {
+    // (Quito writes west and east as "Oe" and "Ea")
+    if let Some(d) = q.strip_prefix("oe").or_else(|| q.strip_prefix("ea")) {
+        return (1..=6).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit());
+    }
     let b = q.as_bytes();
     let part = |b: &[u8]| {
         let digits = b.iter().skip(1).take_while(|c| c.is_ascii_digit()).count();
@@ -2287,6 +2314,40 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     }
                 }
                 PostcodeMode::Default | PostcodeMode::Pl | PostcodeMode::UnitSlash | PostcodeMode::Co => {}
+                PostcodeMode::Ar => {
+                    if is_ar_postcode(t) {
+                        out.nums.push((crate::build::norm_num(t), 0));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Andes => {
+                    if seg_has_text && out.comma_at.is_none() {
+                        let label = t.to_ascii_lowercase();
+                        // (a lot, a shop or a kilometre stands in for the number only where the address has none)
+                        let labelled = matches!(label.as_str(), "mz" | "mza")
+                            || (out.nums.is_empty() && matches!(label.as_str(), "lote" | "lot" | "lt" | "local" | "km"));
+                        let label = if label == "mza" { "mz" } else { label.as_str() };
+                        let mz = labelled.then(|| next.filter(|n| n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))).flatten();
+                        // ("N 24-275" is written with and without the space)
+                        let apart = (is_en_cardinal_dir(t) && t.len() == 1 || t.eq_ignore_ascii_case("oe"))
+                            .then(|| next.filter(|n| n.contains('-') && n.starts_with(|c: char| c.is_ascii_digit())))
+                            .flatten();
+                        let number = match (mz, apart) {
+                            (Some(n), _) => Some(crate::build::norm_num(&format!("{label}{n}"))),
+                            (_, Some(n)) => andean_num(&format!("{t}{n}")),
+                            _ => andean_num(t),
+                        };
+                        if let Some(number) = number {
+                            out.nums.push((number, 0));
+                            skip_next = mz.is_some() || apart.is_some();
+                            attach_letter = false;
+                            attach_block = false;
+                            continue;
+                        }
+                    }
+                }
                 PostcodeMode::Us => {
                     if !seg_has_text
                         && next.is_some_and(|n| n.starts_with(char::is_alphanumeric))
@@ -3017,6 +3078,7 @@ pub fn ordinal_alt(w: &str, langs: u64) -> Option<String> {
 fn is_grid_street_num(s: &str) -> bool {
     (4..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
 }
+
 fn is_bare_street_num(s: &str) -> bool {
     let b = s.as_bytes();
     (1..=3).contains(&b.len()) && b[0] != b'0' && b.iter().all(u8::is_ascii_digit)
@@ -4249,6 +4311,21 @@ mod tests {
         assert_eq!(p.nums, vec![("12".to_string(), 2), ("11000".to_string(), 0)]);
         let p = parse_for("Sveavägen 50, 111 22 Stockholm", PostcodeMode::Spaced5);
         assert_eq!(p.nums, vec![("50".to_string(), 2), ("11122".to_string(), 0)]);
+    }
+    #[test]
+    fn south_american_postcodes_and_lettered_house_numbers() {
+        let nums = |q: &str, cc: &str| parse_for(q, PostcodeMode::from_cc(cc)).nums.into_iter().map(|n| n.0).collect::<Vec<_>>();
+        // Argentina: the province's letter belongs to the postcode
+        assert_eq!(nums("Cabo Domingo 748, V9420 Río Grande", "ar"), ["748", "v9420"]);
+        assert_eq!(nums("Cosquín 982, C1408AAZ Buenos Aires", "ar"), ["982", "c1408aaz"]);
+        // Quito counts from its axes, with or without a space
+        assert_eq!(nums("Eduardo Salazar Gomez N36-04, 170504 Quito", "ec")[0], crate::build::norm_num("N36-04"));
+        assert_eq!(nums("Mallorca N 24-275, 170408 Quito", "ec")[0], crate::build::norm_num("N24-275"));
+        assert_eq!(nums("Paraiso Oe5-551, 170120 Pomasqui", "ec")[0], crate::build::norm_num("Oe5-551"));
+        assert_eq!(nums("Jirón Progreso F-12, 06002 Cajamarca", "pe")[0], crate::build::norm_num("F-12"));
+        // a lot stands in for the number, but not next to one
+        assert_eq!(nums("Goodrick street Lot 7, Corriverton", "gy"), ["lot7"]);
+        assert_eq!(nums("Calle Colón 12 Local 3, Lima", "pe")[0], "12");
     }
     #[test]
     fn extended_global_languages() {

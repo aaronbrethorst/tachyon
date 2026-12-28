@@ -689,7 +689,7 @@ pub(crate) fn eq_norm_num(raw: &str, norm: &str) -> bool {
 }
 
 /// Whether the street of the query has no word of its own, only its kind and directions ("Calle 42", "N 3525 W",
-/// "County Road 400 N"). Without a comma nothing separates the town from the street, so one or two other words may be it.
+/// "County Road 400 N"). Without a comma nothing separates the town from the street, so up to three other words may be it.
 fn kind_or_dir_only(words: &[&str], langs: u64, kind_mask: u32, after_comma_mask: u32) -> bool {
     let own = words.iter().enumerate().take(32).filter(|&(i, w)| {
         kind_mask & (1 << i) == 0
