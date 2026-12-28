@@ -7598,3 +7598,155 @@ fn reverse_prefers_the_street_address_and_lists_a_house_once() {
     assert_eq!(list.iter().filter(|a| a.ends_with(" 136")).count(), 1, "{list:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rural_streets_without_city_or_postcode_do_not_merge_country_wide() {
+    // issue #83: rural roads with empty city & postcode (and same-named cities in different states)
+    // must keep their own county, state, and local extent instead of merging across the country
+    use tachyon::build::{Kind, Place, RegisterAddress};
+    let dir = std::env::temp_dir().join(format!("tachyon-issue83-rural-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut b = Builder::new("us", text::country_langs("us"));
+
+    // 1. Rural register rows in the same state with neither city nor postcode, far apart vs nearby
+    for (num, lon, lat) in [
+        ("10", -92.5000, 39.4000),
+        ("12", -92.5020, 39.4005), // ~200 m away -> same rural street
+        ("14", -92.5000, 36.8000), // ~290 km south in the same state -> separate street
+    ] {
+        b.add_register_address(RegisterAddress {
+            street: "Rural Lane",
+            alt_streets: &[],
+            number: num,
+            postcode: "",
+            city: "",
+            district: "",
+            state: "MO",
+            cc: "us",
+            lon,
+            lat,
+        });
+    }
+    b.finish_registers();
+
+    // 2. Rural OSM streets with empty city & postcode in different states (exact #83 repro)
+    //    plus a second nearby segment in Chariton, MO that should still merge with the first MO way.
+    let street = |id: u64, name: &str, city: &str, county: &str, state: &str, lon: f64, lat: f64, ext: [f64; 4]| Place {
+        osm_type: b'W',
+        osm_id: id,
+        kind: Kind::Street,
+        key: "highway".into(),
+        value: "unclassified".into(),
+        names: vec![name.into()],
+        city: city.into(),
+        county: county.into(),
+        state: state.into(),
+        cc: "us".into(),
+        lon,
+        lat,
+        bbox: Some(ext),
+        ..Default::default()
+    };
+    b.add(&street(100, "Birch Street", "", "Sevier", "Tennessee", -83.5300, 35.8600, [-83.535, 35.865, -83.525, 35.855]));
+    b.add(&street(101, "Birch Street", "", "Chariton", "Missouri", -92.8082, 39.7138, [-92.815, 39.716, -92.805, 39.712]));
+    b.add(&street(102, "Birch Street", "", "Chariton", "Missouri", -92.8040, 39.7138, [-92.806, 39.715, -92.800, 39.713]));
+
+    // 3. Rural OSM streets only ~400 m apart across a state/county line must stay separate
+    b.add(&street(103, "Border Road", "", "Chariton", "Missouri", -93.0000, 40.5800, [-93.002, 40.581, -92.998, 40.579]));
+    b.add(&street(104, "Border Road", "", "Putnam", "Iowa", -93.0000, 40.5835, [-93.002, 40.584, -92.998, 40.583]));
+
+    // 4. Same-named cities in different states without a postcode must stay separate
+    b.add(&street(105, "Main Street", "Springfield", "Sangamon", "Illinois", -89.6500, 39.7817, [-89.655, 39.785, -89.645, 39.778]));
+    b.add(&street(106, "Main Street", "Springfield", "Greene", "Missouri", -93.2923, 37.2090, [-93.298, 37.212, -93.288, 37.206]));
+
+    // 5. Rural OSM houses with NO street way and empty city/postcode in different states (`from_houses`)
+    for (id, hn, county, state, lon, lat) in
+        [(201, "10", "Washington", "Maine", -67.5000, 44.9000), (202, "20", "Phelps", "Nebraska", -99.2385, 40.5889)]
+    {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            key: "place".into(),
+            value: "house".into(),
+            street: "U Road".into(),
+            housenumber: hn.into(),
+            county: county.into(),
+            state: state.into(),
+            cc: "us".into(),
+            lon,
+            lat,
+            ..Default::default()
+        });
+    }
+
+    let p = dir.join("us.idx");
+    b.finish(&p, "test").unwrap();
+    let w = World::open(&p).unwrap();
+
+    let rev = |lon: f64, lat: f64, layer: Option<&str>| -> serde_json::Value {
+        let flt = layer.map(|l| tachyon::world::Filter::parse(&[], &[l]));
+        let hits = w.reverse_filtered(lon, lat, 1, 2.0, flt.as_ref());
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        assert!(!v["features"].as_array().unwrap().is_empty(), "no reverse hit at {lon},{lat}");
+        v["features"][0]["properties"].clone()
+    };
+
+    // Missouri Birch Street keeps Chariton / Missouri and local merged extent (not spanning to TN!)
+    let mo = rev(-92.8082, 39.7138, Some("street"));
+    assert_eq!(mo["name"].as_str(), Some("Birch Street"), "{mo}");
+    assert_eq!(mo["county"].as_str(), Some("Chariton"), "{mo}");
+    assert_eq!(mo["state"].as_str(), Some("Missouri"), "{mo}");
+    let ext = mo["extent"].as_array().unwrap();
+    let west = ext[0].as_f64().unwrap();
+    let east = ext[2].as_f64().unwrap();
+    assert!((east - west) < 0.05, "MO Birch Street extent must stay local, got {ext:?}");
+    assert!(east > -92.801, "nearby MO Birch Street segments should still merge, got {ext:?}");
+
+    // Tennessee Birch Street keeps Sevier / Tennessee and local extent
+    let tn = rev(-83.5300, 35.8600, Some("street"));
+    assert_eq!(tn["county"].as_str(), Some("Sevier"), "{tn}");
+    assert_eq!(tn["state"].as_str(), Some("Tennessee"), "{tn}");
+    let tn_ext = tn["extent"].as_array().unwrap();
+    assert!((tn_ext[2].as_f64().unwrap() - tn_ext[0].as_f64().unwrap()) < 0.05, "TN extent must stay local: {tn_ext:?}");
+
+    // Cross-border rural roads 400 m apart keep their own county & state
+    let b_mo = rev(-93.0000, 40.5800, Some("street"));
+    assert_eq!((b_mo["county"].as_str(), b_mo["state"].as_str()), (Some("Chariton"), Some("Missouri")), "{b_mo}");
+    let b_ia = rev(-93.0000, 40.5835, Some("street"));
+    assert_eq!((b_ia["county"].as_str(), b_ia["state"].as_str()), (Some("Putnam"), Some("Iowa")), "{b_ia}");
+
+    // Same-named cities in different states without postcode stay separate
+    let sp_il = rev(-89.6500, 39.7817, Some("street"));
+    assert_eq!((sp_il["city"].as_str(), sp_il["state"].as_str()), (Some("Springfield"), Some("Illinois")), "{sp_il}");
+    let sp_mo = rev(-93.2923, 37.2090, Some("street"));
+    assert_eq!((sp_mo["city"].as_str(), sp_mo["state"].as_str()), (Some("Springfield"), Some("Missouri")), "{sp_mo}");
+
+    // Rural `from_houses` streets without OSM ways keep their own county & state
+    let ne = rev(-99.2385, 40.5889, None);
+    assert_eq!(
+        (ne["street"].as_str(), ne["county"].as_str(), ne["state"].as_str()),
+        (Some("U Road"), Some("Phelps"), Some("Nebraska")),
+        "{ne}"
+    );
+    let me = rev(-67.5000, 44.9000, None);
+    assert_eq!(
+        (me["street"].as_str(), me["county"].as_str(), me["state"].as_str()),
+        (Some("U Road"), Some("Washington"), Some("Maine")),
+        "{me}"
+    );
+
+    // Rural register streets in the same state 290 km apart do not merge into one statewide extent
+    let reg_north = rev(-92.5000, 39.4000, Some("street"));
+    let reg_ext = reg_north["extent"].as_array().unwrap();
+    assert!(
+        (reg_ext[1].as_f64().unwrap() - reg_ext[3].as_f64().unwrap()).abs() < 0.05,
+        "register rural street extent must stay local: {reg_ext:?}"
+    );
+    let reg_south = rev(-92.5000, 36.8000, None);
+    assert_eq!(reg_south["housenumber"].as_str(), Some("14"), "{reg_south}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

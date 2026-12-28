@@ -657,8 +657,8 @@ struct Merge {
     houses: Vec<House>,
     street_at: FxMap<(u32, u32, u32), u32>,
     by_name: FxMap<u32, Vec<u32>>,
-    /// the town of each place tuple
-    adm_city: Vec<u32>,
+    /// `[city, county, state]` of each place tuple
+    adm_region: Vec<[u32; 3]>,
     /// interned ID of the empty string `""`
     empty: u32,
     stats: Stats,
@@ -669,8 +669,10 @@ struct Rec {
     x: i32,
     y: i32,
     adm: u32,
-    /// the town of `adm`
+    /// the town, county and state of `adm`
     city: u32,
+    county: u32,
+    state: u32,
     postcode: u32,
     /// translated admin names: (field, lang, text, whether it is the tuple's own name)
     adm_langs: Vec<(u8, u8, u32, bool)>,
@@ -701,32 +703,53 @@ struct Entry {
 }
 
 impl Merge {
-    fn note_adm(&mut self, adm: u32, city: u32) {
+    fn note_adm(&mut self, adm: u32, city: u32, county: u32, state: u32) {
         let a = adm as usize;
-        if self.adm_city.len() <= a {
-            self.adm_city.resize(a + 1, 0);
+        if self.adm_region.len() <= a {
+            self.adm_region.resize(a + 1, [self.empty; 3]);
         }
-        self.adm_city[a] = city;
+        self.adm_region[a] = [city, county, state];
+    }
+    /// Whether a non-register draft in `adm` belongs to the same town/state (and county when no town is set).
+    #[inline]
+    fn same_adm_scope(&self, adm: u32, city: u32, county: u32, state: u32) -> bool {
+        let [dc, dco, ds] = self.adm_region[adm as usize];
+        dc == city
+            && (state == self.empty || ds == self.empty || ds == state)
+            && (city != self.empty || county == self.empty || dco == self.empty || dco == county)
     }
     /// Returns the index of a new entry, if one was made.
     fn apply(&mut self, r: Rec) -> Option<usize> {
-        self.note_adm(r.adm, r.city);
+        self.note_adm(r.adm, r.city, r.county, r.state);
         if let Some(h) = r.house {
             self.stats.houses_seen += 1;
             self.houses.push(h);
         }
         let e = r.entry?;
-        let (x, y, city, postcode) = (r.x, r.y, r.city, r.postcode);
+        let (x, y, city, county, state, postcode) = (r.x, r.y, r.city, r.county, r.state, r.postcode);
         if e.kind == Kind::Street {
             let key = e.key;
-            let mut target = self.street_at.get(&(key, city, postcode)).copied();
+            // Without either a town or a postcode, `(key, city, postcode)` is only the street name and
+            // would merge unrelated rural roads country-wide (#83). Even with a town name, keep same-named
+            // towns in different states or far apart from merging.
+            let mut target = if city != self.empty || postcode != self.empty {
+                self.street_at.get(&(key, city, postcode)).copied().filter(|&i| {
+                    let d = &self.drafts[i as usize];
+                    let ds = self.adm_region[d.adm as usize][2];
+                    let state_conflict = !d.register && state != self.empty && ds != self.empty && ds != state;
+                    let max_km = if postcode != self.empty { 100.0 } else { 50.0 };
+                    !state_conflict && km(d.x, d.y, x, y) < max_km
+                })
+            } else {
+                None
+            };
             if target.is_none() {
-                // a piece of a street already known under another postcode, or of a register street nearby;
-                // never merge non-register streets across different towns
+                // a piece of a street already known under another postcode, a rural road without town/postcode,
+                // or a register street nearby; never merge non-register streets across different towns/states/counties
                 let mut best = (1.5f64, None);
                 for &i in self.by_name.get(&key).map(|v| v.as_slice()).unwrap_or(&[]) {
                     let d = &self.drafts[i as usize];
-                    if !d.register && self.adm_city[d.adm as usize] != city {
+                    if !d.register && !self.same_adm_scope(d.adm, city, county, state) {
                         continue;
                     }
                     let m = km(d.x, d.y, x, y);
@@ -789,7 +812,9 @@ impl Merge {
                 return None;
             }
             let id = self.drafts.len() as u32;
-            self.street_at.insert((key, city, postcode), id);
+            if city != self.empty || postcode != self.empty {
+                self.street_at.entry((key, city, postcode)).or_insert(id);
+            }
             self.by_name.entry(key).or_default().push(id);
             self.stats.streets += 1;
         } else if e.kind == Kind::Place {
@@ -1002,7 +1027,7 @@ impl Numbers {
     fn rec(&mut self, p: &Place, lines: Vec<Vec<(i32, i32)>>, opts: BuildOptions) -> Rec {
         let (x, y) = (e7(p.lon), e7(p.lat));
         let adm = self.place_adm(p);
-        let city = self.adms[adm as usize][0];
+        let [city, _, county, state, _, _] = self.adms[adm as usize];
         let postcode = self.place_postcode(p);
         let mut adm_langs = Vec::new();
         if opts.adm_langs && !p.adm_langs.is_empty() {
@@ -1034,7 +1059,7 @@ impl Numbers {
             }
             house = Some(House { key, street, adm, postcode, hn, x, y, osm });
         }
-        let mut rec = Rec { x, y, adm, city, postcode, adm_langs, house, entry: None };
+        let mut rec = Rec { x, y, adm, city, county, state, postcode, adm_langs, house, entry: None };
         if p.kind == Kind::House || p.names.is_empty() || p.names[0].is_empty() {
             return rec;
         }
@@ -1205,6 +1230,8 @@ impl Remap {
         let s = |x: u32| self.strs[x as usize];
         r.adm = self.adms[r.adm as usize];
         r.city = s(r.city);
+        r.county = s(r.county);
+        r.state = s(r.state);
         r.postcode = s(r.postcode);
         r.adm_langs.iter_mut().for_each(|x| x.2 = s(x.2));
         if let Some(h) = r.house.as_mut() {
@@ -1335,15 +1362,47 @@ impl Builder {
         let ci = a.city.trim();
         let di = a.district.trim();
         let state = a.state.trim();
-        // rows without a town are grouped by state, so "Main Street" in NC and in TX stay two streets
+        let (x, y) = (e7(a.lon), e7(a.lat));
+        let no_loc = ci.is_empty() && pc.is_empty();
+        // rows without a town are grouped by state (and by distance when they also lack a postcode)
         let town = if ci.is_empty() { state } else { ci };
-        let cached = self.reg_last.as_ref().and_then(|(ls, lp, lc, lid)| (ls == st && lp == pc && lc == town).then_some(*lid));
+        let cached = self.reg_last.as_ref().and_then(|(ls, lp, lc, lid)| {
+            if ls == st && lp == pc && lc == town {
+                if !no_loc {
+                    return Some(*lid);
+                }
+                let d = &self.m.drafts[*lid as usize];
+                if km(d.x, d.y, x, y) < 1.5 {
+                    return Some(*lid);
+                }
+            }
+            None
+        });
         let (id, created) = if let Some(existing) = cached {
             (existing, false)
         } else {
             let key = self.n.street_key(st);
-            let reg_key = (key, self.intern_reg_key(pc), self.intern_reg_key(town));
-            let res = if let Some(&existing) = self.reg_map.get(&reg_key) {
+            let existing = if no_loc {
+                let state_id = self.n.strs.id(state);
+                let empty = self.m.empty;
+                let mut best = (1.5f64, None);
+                for &i in self.m.by_name.get(&key).map(|v| v.as_slice()).unwrap_or(&[]) {
+                    let d = &self.m.drafts[i as usize];
+                    let da = self.n.adms[d.adm as usize];
+                    if !d.register || da[0] != empty || d.postcode != empty || da[3] != state_id {
+                        continue;
+                    }
+                    let m = km(d.x, d.y, x, y);
+                    if m < best.0 {
+                        best = (m, Some(i));
+                    }
+                }
+                best.1
+            } else {
+                let reg_key = (key, self.intern_reg_key(pc), self.intern_reg_key(town));
+                self.reg_map.get(&reg_key).copied()
+            };
+            let res = if let Some(existing) = existing {
                 (existing, false)
             } else {
                 let adm = self.n.adm(ci, di, "", state, a.cc, "");
@@ -1365,8 +1424,8 @@ impl Builder {
                     hnr: 0,
                     postcode,
                     adm,
-                    x: 0,
-                    y: 0,
+                    x,
+                    y,
                     ext: [0; 4],
                     imp: 0.05,
                     span: 0.0,
@@ -1375,15 +1434,16 @@ impl Builder {
                     lang_names: Vec::new(),
                     lines: Vec::new(),
                 });
-                let city = self.n.adms[adm as usize][0];
-                self.m.note_adm(adm, city);
+                let [city, _, county, state_id, _, _] = self.n.adms[adm as usize];
+                self.m.note_adm(adm, city, county, state_id);
                 // with neither town nor postcode the key is only the name, which says nothing about where it is:
-                // such a street is found by distance through `by_name`
-                if state.is_empty() || !pc.is_empty() {
+                // such a street is found by distance through `by_name` (#83)
+                if !no_loc {
                     self.m.street_at.entry((key, city, postcode)).or_insert(id);
+                    let reg_key = (key, self.intern_reg_key(pc), self.intern_reg_key(town));
+                    self.reg_map.insert(reg_key, id);
                 }
                 self.m.by_name.entry(key).or_default().push(id);
-                self.reg_map.insert(reg_key, id);
                 self.reg_pending.push(id);
                 self.stats.register_streets += 1;
                 (id, true)
@@ -1425,11 +1485,10 @@ impl Builder {
                 tuple[1] = self.n.strs.id(di);
                 let new_adm = self.n.adm_of(tuple);
                 self.m.drafts[id as usize].adm = new_adm;
-                self.m.note_adm(new_adm, tuple[0]);
+                self.m.note_adm(new_adm, tuple[0], tuple[2], tuple[3]);
             }
         }
 
-        let (x, y) = (e7(a.lon), e7(a.lat));
         let hn_id = self.n.strs.id(hn);
         let d = &mut self.m.drafts[id as usize];
         // Fast-path adjacent box/apartment duplicates (common in sorted registers like BeST / BAN / BAG)
@@ -1600,17 +1659,32 @@ impl Builder {
     /// The street a house belongs to, if it is known: by name, town and postcode, else the nearest of that name
     /// within 2 km.
     fn street_of(&self, h: &House) -> Option<u32> {
-        let city = self.n.adms[h.adm as usize][0];
-        if let Some(&t) = self.m.street_at.get(&(h.key, city, h.postcode)) {
-            return Some(t);
+        let [city, _, county, state, _, _] = self.n.adms[h.adm as usize];
+        let empty = self.m.empty;
+        if city != empty || h.postcode != empty {
+            if let Some(&t) = self.m.street_at.get(&(h.key, city, h.postcode)) {
+                let d = &self.m.drafts[t as usize];
+                let ds = self.n.adms[d.adm as usize][3];
+                let state_conflict = !d.register && state != empty && ds != empty && ds != state;
+                let max_km = if h.postcode != empty { 100.0 } else { 50.0 };
+                if !state_conflict && km(d.x, d.y, h.x, h.y) < max_km {
+                    return Some(t);
+                }
+            }
         }
         let mut best = (2.0f64, None);
         for &i in self.m.by_name.get(&h.key).map(|v| v.as_slice()).unwrap_or(&[]) {
             let d = &self.m.drafts[i as usize];
             // (a street of the same name in the next town is another street; a register names towns its own way,
             // so its streets are matched by distance alone)
-            if !d.register && self.n.adms[d.adm as usize][0] != city {
-                continue;
+            if !d.register {
+                let da = self.n.adms[d.adm as usize];
+                if da[0] != city
+                    || (state != empty && da[3] != empty && da[3] != state)
+                    || (city == empty && county != empty && da[2] != empty && da[2] != county)
+                {
+                    continue;
+                }
             }
             let m = km(d.x, d.y, h.x, h.y);
             if m < best.0 {
@@ -1626,7 +1700,7 @@ impl Builder {
         let empty = self.n.strs.id("");
         // pieces of a street for the houses of one part of the town (suburb or district) that the street's own
         // entry does not name: "Fischerweg 5a, Nofels" where the street is known as "Fischerweg, Feldkirch"
-        let mut part_at: HashMap<(u32, u32, u32, u32), u32> = HashMap::new();
+        let mut part_at: HashMap<(u32, u32, u32), u32> = HashMap::new();
         // (piece, the street it was taken from)
         let mut taken: Vec<(u32, u32)> = Vec::new();
         // a register's street that names no part of the town takes the part most of its houses on the map name
@@ -1728,7 +1802,7 @@ impl Builder {
                     let piece_pc = if h.postcode != empty { h.postcode } else { d.postcode };
                     let piece_adm = if part != empty { h.adm } else { d.adm };
                     let piece_imp = if diff_pc && !diff_part { (p_imp - 0.02).max(0.05) } else { 0.05 };
-                    let piece = *part_at.entry((h.key, city, piece_pc, piece_part)).or_insert_with(|| {
+                    let piece = *part_at.entry((t, piece_pc, piece_part)).or_insert_with(|| {
                         let id = self.m.drafts.len() as u32;
                         self.m.drafts.push(Draft {
                             kind: Kind::Street as u8,
@@ -1788,7 +1862,9 @@ impl Builder {
                     lang_names: Vec::new(),
                     lines: Vec::new(),
                 });
-                self.m.street_at.insert((h.key, city, h.postcode), id);
+                if city != empty || h.postcode != empty {
+                    self.m.street_at.entry((h.key, city, h.postcode)).or_insert(id);
+                }
                 self.m.by_name.entry(h.key).or_default().push(id);
                 self.stats.streets += 1;
                 id
