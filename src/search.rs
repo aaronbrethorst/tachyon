@@ -224,12 +224,13 @@ struct AdmMeta {
     fb_mask: u16,
     near_exact: u16,
     all_exact: u16,
-    _pad: u16,
+    /// 1 when the query has every word of the city's name
+    city_named: u16,
     adm: u32,
 }
 impl Default for AdmMeta {
     fn default() -> Self {
-        AdmMeta { stamp: 0, nb_mask: 0, fb_mask: 0, near_exact: 0, all_exact: 0, _pad: 0, adm: NONE }
+        AdmMeta { stamp: 0, nb_mask: 0, fb_mask: 0, near_exact: 0, all_exact: 0, city_named: 0, adm: NONE }
     }
 }
 #[derive(Clone, Copy)]
@@ -687,10 +688,26 @@ pub(crate) fn eq_norm_num(raw: &str, norm: &str) -> bool {
     raw.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).eq(norm.chars())
 }
 
-/// A typed number that is itself a Czech evidence number ("ev148" from "ev.148"): a house number, although
-/// it has no leading digits like the postcode shapes (`text::parse_for`).
-fn is_evidence_query(q: &str) -> bool {
-    q.strip_prefix("ev").is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()))
+/// The block ("22б") of a Bulgarian block number, typed or stored ("бл. 22Б", "Блок 22Б"), normalised.
+fn bg_block(num: &str) -> Option<String> {
+    let n = norm_num(num);
+    let rest = n.strip_prefix("блок").or_else(|| n.strip_prefix("бл"))?;
+    rest.starts_with(|c: char| c.is_ascii_digit()).then(|| rest.to_string())
+}
+
+/// How many characters at the end of a country-shaped postcode name the place within its area: UK (`EC3R 7LP`,
+/// 3-char inward), NL (`3521 CB`, 2-char letter tail), CA (`K1A 0B1`, 3-char LDU), IE Eircode (`D02 X285`, 4-char
+/// unique ID after a 3-char routing key), MT (`MLH 9064`, 4 digits after the town's letters), PL/CZ/SK/SE/GR
+/// (`31019`, 3-char local tail), PT (`1000001`, 3-char tail), BR (`01310100`, 3-char tail).
+fn postcode_tail(q: &str) -> usize {
+    let b = q.as_bytes();
+    if b.len() == 6 && b[..4].iter().all(u8::is_ascii_digit) {
+        2
+    } else if b.len() == 7 && b[0].is_ascii_alphabetic() && (b[1].is_ascii_digit() || b[3..].iter().all(u8::is_ascii_digit)) {
+        4
+    } else {
+        3
+    }
 }
 
 /// A Czech evidence number ("ev.148", číslo evidenční) for the typed number `norm`.
@@ -851,6 +868,17 @@ fn words_cached(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: boo
         }
         (w, cw)
     })
+}
+
+/// In "Via Mascali 77 Roma" the house number parts the street from the town as a comma would: the index of the
+/// first word after it. Only when a street kind and a name stand before it ("Via 4 Novembre" has no name there)
+/// and no street kind after it.
+fn num_word(parsed: &text::Parsed, words: &[&str], langs: u64) -> Option<usize> {
+    let at = split_words_at(&parsed.text, Some(parsed.num_at?), langs, false).1?;
+    let (before, after) = (words.get(..at)?, words.get(at..)?);
+    let is_kind = |w: &&str| text::is_street_kind(w, langs);
+    let is_name = |w: &&str| !text::is_street_kind(w, langs) && !text::is_street_connector(w);
+    (before.iter().any(is_kind) && before.iter().any(is_name) && !after.is_empty() && !after.iter().any(is_kind)).then_some(at)
 }
 
 fn split_words_at(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: bool) -> (Vec<String>, Option<usize>) {
@@ -1131,7 +1159,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         }
         nums.clear();
         last_text = true;
-    } else if let Some(cw) = comma_word {
+    } else if let Some(cw) = comma_word.or_else(|| num_word(&parsed, &words, langs)) {
         for i in cw..words.len().min(32) {
             after_comma_mask |= 1 << i;
         }
@@ -1717,6 +1745,21 @@ fn run(
             state_abbr_mask |= 1 << i;
         }
     }
+    // "<town>, <street> <number>" ("Roma, Via San Fili 31"): the street's kind and the number stand only after the
+    // comma, next to the street's own name.
+    let before_comma_mask = if after_comma_mask != 0 { (((1u64 << nt.min(32)) - 1) as u32) & !after_comma_mask } else { 0 };
+    let place_first = before_comma_mask != 0
+        && !parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc)).house_before_comma
+        && kind_mask & before_comma_mask == 0
+        && kind_mask & after_comma_mask != 0
+        && after_comma_mask & !kind_mask & !connector_mask != 0;
+    // There the qualifier of the town ends the words before the comma ("Mustamäe linnaosa, Ehitajate tee 46").
+    if place_first && nt >= 3 {
+        let last = 31 - before_comma_mask.leading_zeros() as usize;
+        if last >= 1 && text::is_admin_qualifier(words[last], langs) {
+            admin_qual_mask |= 1 << last;
+        }
+    }
     let lens = s.lens();
     m.clear();
     let t0 = std::time::Instant::now();
@@ -1780,7 +1823,10 @@ fn run(
     let t1 = std::time::Instant::now();
     // a number that is part of a name ("5th Avenue", "Straße des 17. Juni")
     let dict = s.dict();
-    let num_word: Vec<u32> = nums.iter().map(|n| dict.find(&n.0).unwrap_or(NONE)).collect();
+    // (not the "3" at the end of "3-й провулок 3": the text has that number already, this one is the house)
+    let last_short = nums.iter().rposition(|n| (1..=3).contains(&n.1));
+    let is_house = |k: usize, n: &str| Some(k) == last_short && words.contains(&n);
+    let num_word: Vec<u32> = nums.iter().enumerate().map(|(k, n)| dict.find(&n.0).filter(|_| !is_house(k, &n.0)).unwrap_or(NONE)).collect();
     let has_num_word = num_word.iter().any(|&w| w != NONE);
     // Synthetic postcode postings (`\x1f<norm_pc>`): O(1) Bloom check + zero-alloc dict lookup.
     // On older shards without postcode postings this skips immediately via the Bloom filter.
@@ -2326,7 +2372,6 @@ fn run(
         }
     }
     let query_mask = if nt >= 32 { u32::MAX } else { (1u32 << nt) - 1 };
-    let before_comma_mask = if after_comma_mask != 0 { query_mask & !after_comma_mask } else { 0 };
     // When a comma separates `<street>, <city>` and a street-kind token or German/Dutch street suffix appears
     // strictly before the comma, a candidate street matching only post-comma words in its display name has
     // swapped street and city across the comma (e.g. "Erlangenstr. 16, 90765 Fuerth" -> "Fürther Straße, Erlangen").
@@ -2542,6 +2587,7 @@ fn run(
         if !by_name && num_named == 0 {
             continue;
         }
+        let mut city_named = false;
         let mut adm_near_exact = 0u32;
         let mut adm_all_exact = 0u32;
         let mut adm_any_mask = 0u32;
@@ -2612,11 +2658,17 @@ fn run(
                 meta.fb_mask = fb_mask;
                 meta.near_exact = ne;
                 meta.all_exact = ne | fe;
+                meta.city_named = 0;
+                if ne != 0 && !nums.is_empty() && a.city != NONE {
+                    let city = text::words(strs.get(a.city, &mut buf), langs);
+                    meta.city_named = (!city.is_empty() && city.iter().all(|c| words.contains(&c.as_str()))) as u16;
+                }
                 if (nb_mask | fb_mask) != 0 {
                     adm_cache.scores[slot_idx] = AdmScores { nb, fb };
                 }
             }
             adm_near_exact = meta.near_exact as u32;
+            city_named = meta.city_named != 0;
             adm_all_exact = meta.all_exact as u32;
             adm_any_mask = (meta.nb_mask | meta.fb_mask) as u32;
             let (mut nb_m, mut fb_m) = (meta.nb_mask, meta.fb_mask);
@@ -2671,7 +2723,10 @@ fn run(
         let mut qual_swaps = 0u32;
         if admin_qual_mask != 0 && (adm_any_mask & !kind_mask & !admin_qual_mask) != 0 {
             for (i, b) in best.iter_mut().enumerate().take(nt.min(32)) {
-                if *b <= 0.0 && (admin_qual_mask & (1 << i) != 0) {
+                // (the qualifier belongs to the word before it: "Kesklinna linnaosa, Pärnu maantee 41" is no
+                // "Kesklinna sild" in the town of Pärnu)
+                let town = (0..i).rev().find(|&k| admin_qual_mask & (1 << k) == 0);
+                if *b <= 0.0 && admin_qual_mask & (1 << i) != 0 && town.is_some_and(|k| adm_any_mask & (1 << k) != 0) {
                     *b = 0.50;
                     qual_swaps += 1;
                 }
@@ -2744,8 +2799,10 @@ fn run(
         // strictly before the comma, a candidate street matching only post-comma words in its display name has
         // swapped street and city across the comma: never treat it as a full match (which would short-circuit typo
         // lookup for the real street), penalize it, and never hand out its house numbers.
-        let swapped_street =
-            e.kind == 1 && pre_has_street && (name_mask & before_comma_mask & !kind_mask) == 0 && (name_mask & after_comma_mask) != 0;
+        // The same with the town first: "Roma, Via San Fili 31" is not the "Via Roma" of San Fili.
+        let swapped_street = e.kind == 1
+            && ((pre_has_street && (name_mask & before_comma_mask & !kind_mask) == 0 && (name_mask & after_comma_mask) != 0)
+                || (place_first && (name_mask & after_comma_mask & !kind_mask) == 0 && (name_mask & before_comma_mask) != 0));
         full |= (unmatched == 0 && kind_swaps == 0 && !only_street_kind && !swapped_street) || pc_ent_match;
         kind_full |= (unmatched == 0 && !only_street_kind && !swapped_street) || pc_ent_match;
         let mut cov = (covered & all_words).count_ones() as f32 / nwc as f32;
@@ -2849,6 +2906,8 @@ fn run(
         // ---- house numbers and postcodes
         let mut num = NONE;
         let mut exact_house = false;
+        // other places with the number that was found (two buildings, or two villages of one municipality)
+        let mut places: Vec<(u32, i32, i32)> = Vec::new();
         let mut matched_poi_hnr = false;
         let mut unmatched_hnr = 0u32;
         let mut interp = 0u32;
@@ -2910,20 +2969,10 @@ fn run(
             // `interpolate` is an explicit opt-in that the query is complete: a trailing house number ("Wien,
             // Musterstraße 47") is then not one still being typed, or it could never be interpolated.
             let typing = !last_text && !p.interpolate && k == nums.len() - 1;
-            if digits == 0 && !is_evidence_query(q) {
-                // Country-shaped postcode (`text::parse_for` gives it no leading digits):
-                // UK (`EC3R 7LP`, 3-char inward), NL (`3521 CB`, 2-char letter tail), CA (`K1A 0B1`, 3-char LDU),
-                // IE Eircode (`D02 X285`, 4-char unique ID after 3-char routing key), PL/CZ/SK/SE (`31019`, 3-char
-                // local tail), PT (`1000001`, 3-char tail), BR (`01310100`, 3-char tail).
-                // A house number is never read from it; entries without a postcode neither gain nor lose.
-                let qb = q.as_bytes();
-                let tail = if qb.len() == 6 && qb[..4].iter().all(u8::is_ascii_digit) {
-                    2
-                } else if qb.len() == 7 && qb[0].is_ascii_alphabetic() && qb[1].is_ascii_digit() {
-                    4
-                } else {
-                    3
-                };
+            if digits == 0 && !text::is_text_house_number(q) {
+                // Country-shaped postcode (`text::parse_for` gives it no leading digits). A house number is never
+                // read from it; entries without a postcode neither gain nor lose.
+                let tail = postcode_tail(q);
                 area_named = true;
                 if postcode.is_empty() {
                     if town_matches_pc(k) {
@@ -2969,16 +3018,24 @@ fn run(
                 // typed, the first that begins so ("12" of "121")
                 let mut found: Option<(u32, f32, i32, i32)> = None;
                 s.nums(&e, |i, h| {
+                    if found.is_some_and(|f| f.1 >= 1.2) {
+                        let same =
+                            if h.n == u32::MAX { digits == 0 && eq_norm_num(h.rest, q) } else { h.n == lead && eq_norm_num(h.rest, rest) };
+                        if same {
+                            places.push((i, h.x, h.y));
+                        }
+                        return same;
+                    }
                     if h.n == u32::MAX {
                         if found.is_none() && eq_norm_num(h.rest, q) {
                             found = Some((i, 1.2, h.x, h.y));
                         }
-                        return found.is_none();
+                        return found.is_none_or(|f| f.1 >= 1.2);
                     }
                     if h.n == lead {
                         if eq_norm_num(h.rest, rest) {
                             found = Some((i, 1.2, h.x, h.y));
-                            return false;
+                            return true;
                         }
                         if found.is_none() {
                             found = Some((i, 0.8, h.x, h.y));
@@ -3044,7 +3101,30 @@ fn run(
                         true
                     });
                 }
-                if let Some((i, bonus, x, y)) = found {
+                // A Bulgarian block, however the map writes it, else the plain number
+                if s.meta.cc == "bg" && digits == 0 && found.is_none() {
+                    if let Some(block) = bg_block(q) {
+                        s.nums(&e, |i, h| {
+                            let is_block = h.n == u32::MAX && bg_block(h.rest).is_some_and(|b| b == block);
+                            if is_block || (found.is_none() && eq_norm_num(&h.text(), &block)) {
+                                found = Some((i, if is_block { 1.2 } else { 0.8 }, h.x, h.y));
+                            }
+                            !is_block
+                        });
+                    }
+                }
+                if let Some((mut i, bonus, mut x, mut y)) = found {
+                    // of several places the one nearest to the centre of the map
+                    if let (Some((lon, lat, kx, _)), false) = (pos_geo, places.is_empty()) {
+                        let far = |x: i32, y: i32| metres_kx(lon, lat, x as f64 / UNIT, y as f64 / UNIT, kx);
+                        for p in places.iter_mut() {
+                            if far(p.1, p.2) < far(x, y) {
+                                std::mem::swap(&mut p.0, &mut i);
+                                std::mem::swap(&mut p.1, &mut x);
+                                std::mem::swap(&mut p.2, &mut y);
+                            }
+                        }
+                    }
                     num = i;
                     exact_house = bonus >= 1.2;
                     (hx, hy) = (x, y);
@@ -3106,7 +3186,15 @@ fn run(
             if e.kind == 2 && e.hnr != NONE && digits > 0 && (digits <= 3 || !postcode.is_empty() || nums.len() >= 2) {
                 unmatched_hnr += 1;
             }
-            missing += 1;
+            // ("S/N" and "bb" say that there is no number to find)
+            if !text::is_no_number(q) {
+                missing += 1;
+            }
+        }
+        // "Corso Cavour 33, Verona" is in the city of Verona before Zevio, which lies in the province of Verona. Only
+        // between houses found, and not for a street that has the city's name itself.
+        if city_named && num != NONE && adm_near_exact & !exact_name_mask & !kind_mask != 0 {
+            score += 0.1;
         }
         // When an address query asks for a specific house number that does not match a POI's own house number,
         // do not let a higher-importance POI on the street (especially one whose name only matched city/state/kind
@@ -3242,6 +3330,11 @@ fn run(
         // (v4: the name is in the cold record; reuse it when already loaded, else read only the name varint below)
         let hit_name = if s.v4 && !e.is_cold_loaded() { NONE } else { e.name };
         hits.push((Hit { shard, ent: id, num, interp, score, x: hx, y: hy }, hit_name, e.kind, tier));
+        // (its other places in the list only when they are not next to it)
+        let apart = |x: i32, y: i32| metres(hx as f64 / UNIT, hy as f64 / UNIT, x as f64 / UNIT, y as f64 / UNIT) >= 400.0;
+        for &(num, x, y) in places.iter().filter(|p| num != NONE && apart(p.1, p.2)) {
+            hits.push((Hit { shard, ent: id, num, interp, score: score - 0.001, x, y }, hit_name, e.kind, tier));
+        }
     }
     stage::add(Stage::Score, t2);
     if TRACE.with(|t| *t) {
@@ -3592,16 +3685,9 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     for (k, (q, digits)) in nums.iter().enumerate() {
         let digits = *digits;
         let typing = !last_text && !p.interpolate && k + 1 == nums.len();
-        if digits == 0 && !is_evidence_query(q) {
+        if digits == 0 && !text::is_text_house_number(q) {
             if !postcode.is_empty() {
-                let qb = q.as_bytes();
-                let tail = if qb.len() == 6 && qb[..4].iter().all(u8::is_ascii_digit) {
-                    2
-                } else if qb.len() == 7 && qb[0].is_ascii_alphabetic() && qb[1].is_ascii_digit() {
-                    4
-                } else {
-                    3
-                };
+                let tail = postcode_tail(q);
                 if postcode == q.as_str() {
                     postcode_match = Some("exact");
                 } else if postcode.len() > tail

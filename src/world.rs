@@ -83,6 +83,16 @@ fn strong(hits: &[Hit], lon: f64, lat: f64, reach: f64) -> bool {
     search::metres(lon, lat, best.x as f64 / UNIT, best.y as f64 / UNIT) / 1000.0 <= reach * 1.5
 }
 
+/// A house already in a reverse answer (one house can have several points in a shard).
+struct HouseSeen {
+    shard: u16,
+    name: u32,
+    num: String,
+    osm: Option<(u8, u64)>,
+    x: i32,
+    y: i32,
+}
+
 pub struct World {
     pub shards: Vec<Arc<Shard>>,
     /// how often each shard was asked (for the order of warming)
@@ -511,7 +521,7 @@ impl World {
                 let h = &hits[0];
                 let s = &self.shards[h.shard as usize];
                 let parsed = search::parse_of(&p.q, crate::text::PostcodeMode::from_cc(&s.meta.cc));
-                let has_pc = parsed.nums.iter().any(|(q, d)| (*d == 0 || *d >= 4) && q.len() >= 4);
+                let has_pc = parsed.nums.iter().any(|(q, d)| (*d == 0 || *d >= 4) && q.len() >= 4 && !crate::text::is_text_house_number(q));
                 has_pc && {
                     // A sole 4-digit number that already matched as a street house number (e.g. "1600 Pennsylvania Ave")
                     // is not a mismatched postcode.
@@ -733,6 +743,8 @@ impl World {
         let ends_dot = p.q.trim_end().ends_with('.');
         let preserve_last = !ends_dot && search::words_of(&p.q, 0).last().is_none_or(|w| !w.as_bytes()[0].is_ascii_digit());
         let default_parsed = search::parse_of(&p.q, crate::text::PostcodeMode::Default);
+        // the last word is not a segment of its own, as the town "Court" is in "Rue du Temple 22, Court"
+        let in_street = p.q.rsplit(',').next().is_some_and(|seg| search::words_of(seg, 0).len() >= 2);
         let mut known: Vec<(bool, bool, u64, u64, usize)> = Vec::new();
         for (i, s) in self.shards.iter().enumerate() {
             if Some(i) == self.world {
@@ -817,6 +829,9 @@ impl World {
                     continue;
                 }
                 if k + 1 == n {
+                    // (a street kind is known wherever it is one, though the shard may hold its short form only: the
+                    // "avenue" of "Dublin, 13 Collins Avenue" is "ave" in Ireland and a rare word in Spain)
+                    exact_last |= skip_kind && in_street && is_kind(w);
                     let (a, b) = dict.prefix_range(w);
                     if b > a {
                         if n >= 2 && w.len() >= 4 && dict.find(w).is_some() {
@@ -1135,11 +1150,12 @@ impl World {
                     if k.num != n || !near(k) {
                         return false;
                     }
-                    if k.shard == h.shard {
-                        return k.name == e.name;
+                    if k.shard == h.shard && k.name == e.name {
+                        return true;
                     }
+                    // (a register writes "VIA ROMA", the map "Via Roma")
                     let ks = &self.shards[k.shard as usize];
-                    ks.strs().get(k.name, &mut a) == s.strs().get(e.name, &mut b)
+                    ks.strs().get(k.name, &mut a).to_lowercase() == s.strs().get(e.name, &mut b).to_lowercase()
                 };
                 if seen_num.iter().any(same_house) {
                     continue;
@@ -1279,6 +1295,11 @@ impl World {
         // lands slightly closer to the street centreline than to the building point. A small rank offset keeps
         // houses and objects right at the point ahead of their road while empty road taps still find the street.
         const STREET_BIAS_M: f64 = 20.0;
+        // Several entries can be at one point (points are stored to about a metre). A house that is also listed under
+        // the name of its town ("Doubravčice 136" for "Slunečná 136, Doubravčice") comes after its street address,
+        // and the centre of a postcode after what stands there.
+        const TOWN_NAME_M: f64 = 1.5;
+        const POSTCODE_BIAS_M: f64 = 2.0;
         const MAX_REVERSE_VISITED: usize = 25_000;
         let f = filter.filter(|f| !f.is_empty());
         let allow_houses = f.is_none_or(Filter::allows_house_number);
@@ -1449,13 +1470,21 @@ impl World {
                                 }
                                 if entry_ok && m_sq <= max_d_sq {
                                     let m = m_sq.sqrt();
-                                    let rank = if e.kind == 1 { m + STREET_BIAS_M } else { m };
+                                    let mut is_postcode = || e.class != NONE && strs.get(s.class(e.class).value, vbuf) == "postcode";
+                                    let rank = m + if e.kind == 1 {
+                                        STREET_BIAS_M
+                                    } else if is_postcode() {
+                                        POSTCODE_BIAS_M
+                                    } else {
+                                        0.0
+                                    };
                                     found.push((rank, m, Hit { shard: i as u16, ent: id, num: NONE, interp: 0, score: 0.0, x: hx, y: hy }));
                                 }
-                                // a street's houses lie around its line or point: `layer=address` collects every
-                                // house number within `radius` regardless of street centroid distance or per-street
-                                // cap, while default / `layer=house` keeps up to `limit.clamp(1, 5)` nearest houses
-                                if want_nums && (addr_mode || m_sq < 9_000_000.0) {
+                                // (a house can be kilometres from the street's point: the grid lists the street at each of
+                                // its houses.) `layer=address` collects every house number within `radius` regardless of
+                                // the per-street cap, while default / `layer=house` keeps up to `limit.clamp(1, 5)`
+                                // nearest houses
+                                if want_nums {
                                     if addr_mode {
                                         s.num_coords(&e, |k, nx, ny| {
                                             let d_sq = dist_sq(nx as f64 / UNIT, ny as f64 / UNIT);
@@ -1508,20 +1537,64 @@ impl World {
                     .then_with(|| a.2.ent.cmp(&b.2.ent))
                     .then_with(|| a.2.num.cmp(&b.2.num))
             };
-            if limit > 0 && found.len() > limit.saturating_mul(3) {
-                let (head, _, _) = found.select_nth_unstable_by(limit, cmp_rev);
-                head.sort_unstable_by(cmp_rev);
+            // (some more than asked for: one house can have several places, and several entries can be at one point)
+            let want = limit.saturating_mul(3).saturating_add(5);
+            if limit > 0 && found.len() > want.saturating_mul(3) {
+                found.select_nth_unstable_by(want, cmp_rev);
+                found.truncate(want);
+                found.sort_unstable_by(cmp_rev);
             } else {
                 found.sort_by(|a, b| a.0.total_cmp(&b.0));
+                found.truncate(want);
             }
-            found
-                .iter()
-                .take(limit)
-                .map(|&(_, m, mut h)| {
-                    h.score = m as f32;
-                    h
-                })
-                .collect()
+            // the houses among them: number, and whether the street has the name of the town
+            let mut named: Vec<(usize, String, bool)> = Vec::new();
+            for (n, f) in found.iter().enumerate().filter(|(_, f)| f.2.is_street_house()) {
+                let s = &self.shards[f.2.shard as usize];
+                let e = s.ent(f.2.ent);
+                let Some(num) = s.num(&e, f.2.num) else { continue };
+                let is_town = e.kind == 1 && e.name != NONE && e.adm != NONE && {
+                    let a = s.adm(e.adm);
+                    e.name == a.city || e.name == a.district || e.name == a.locality
+                };
+                named.push((n, num.0, is_town));
+            }
+            for (n, num, _) in named.iter().filter(|h| h.2) {
+                let at = found[*n].0;
+                let street = |h: &&(usize, String, bool)| !h.2 && h.1 == *num && (found[h.0].0 - at).abs() <= TOWN_NAME_M;
+                if let Some(d) = named.iter().filter(street).map(|h| found[h.0].0).reduce(f64::max) {
+                    found[*n].0 = at.max(d + 0.001);
+                }
+            }
+            found.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut out: Vec<Hit> = Vec::with_capacity(found.len().min(limit));
+            // the houses in `out`: number, street, OpenStreetMap object
+            let mut houses: Vec<HouseSeen> = Vec::new();
+            for &(_, m, mut h) in found.iter() {
+                if out.len() >= limit {
+                    break;
+                }
+                h.score = m as f32;
+                if limit > 1 && h.is_street_house() {
+                    let s = &self.shards[h.shard as usize];
+                    let e = s.ent(h.ent);
+                    let num = s.num(&e, h.num).map(|n| n.0).unwrap_or_default();
+                    let osm = s.num_osm_ent(&e, h.num);
+                    let same = |k: &HouseSeen| {
+                        k.shard == h.shard
+                            && k.num == num
+                            && ((k.osm.is_some() && k.osm == osm)
+                                || k.name == e.name
+                                    && search::metres(k.x as f64 / UNIT, k.y as f64 / UNIT, h.x as f64 / UNIT, h.y as f64 / UNIT) < 100.0)
+                    };
+                    if houses.iter().any(same) {
+                        continue;
+                    }
+                    houses.push(HouseSeen { shard: h.shard, name: e.name, num, osm, x: h.x, y: h.y });
+                }
+                out.push(h);
+            }
+            out
         })
     }
 
