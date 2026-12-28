@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.20 (2026-12-28)
+
+Ships major international address parsing, multi-place house-number and reverse-geocoding improvements across 47 European countries (`#85`, thanks @bator), fixes rural street country-wide merging (`#83`, thanks @justingray0) and US state-code-as-city register rows (`#84`/`#89`, thanks @justingray0 and @ahad-hossin), unifies `bbox`, `/reverse?format=jsonv2`, and FFI `lang` validation (`#82`, thanks @antamd), and refreshes dependencies (`zstd` `0.14.6`, `mimalloc` `3.7.3`, Rust Alpine digest). Query-time improvements take effect immediately on existing `v3`/`v4` shards; build-time fixes (`#83`, `#84`/`#89`, `#85` multi-place house points and EE/IS/RS/LI registers) take effect on rebuilt shards.
+
+### Fixed
+- **Rural streets without city or postcode merging country-wide (`#83`, `src/build.rs`):** Skipped `street_at` exact lookup/insertion whenever both `city` and `postcode` are empty across `Merge::apply`, `add_register_address`, `street_of`, and `attach_houses` (`from_houses`), falling back to distance-bounded `by_name` matching. Added region-scope and distance guards so rural roads never merge across state or county borders, same-named cities without a postcode in different states (`Springfield, IL` vs `Springfield, MO`) stay separate, and city-less/postcode-less register rows group by distance instead of statewide.
+- **US Overture state codes returned as city (`#84`, `#89`, `src/register.rs`, `src/build.rs`):** Stopped treating a lone first-level US `address_levels` entry (`["NC", null]`) as `city`; stores it in `state` instead (with OSM full state names overriding the 2-letter code when available) while preserving single-level towns outside the US (`["Rīga", null, null]`).
+- **Validation consistency across HTTP and FFI (`#82`, `src/world.rs`, `src/serve.rs`, `src/ffi.rs`, `include/tachyon.h`):** Extracted shared `validate_bbox` and `parse_bbox` into `src/world.rs` (zero extra `Vec` allocations), ran `bad_geo_params` and whitespace trimming on `/reverse?format=jsonv2`, and made invalid UTF-8 in `lang` fail closed in `tachyon_search` and `tachyon_reverse`.
+- **Reverse geocoding accuracy and duplicate houses (`#85`, `src/build.rs`, `src/world.rs`, `src/search.rs`):** Kept every distinct point of a house number (>= 5 m apart, up to 32) so multi-entrance buildings and duplicate addresses across villages are preserved, removed the 3 km house-lookup cutoff in `/reverse`, ranked street addresses ahead of town-named house aliases and postcodes at the same point, and deduplicated multi-point houses in `/reverse` lists.
+
+### Added
+- **Open national registers for Estonia, Iceland, Serbia, and Liechtenstein (`#85`, `scripts/fetch-registers.sh`, `docs/registers.md`):** Allowlisted `ee/countrywide` (CC0), `li/countrywide` (swisstopo OGD), `rs/countrywide` (Serbian open data), and `Stadfangaskrá` (HMS Iceland) in Overture export despite upstream `LicenseRef-Proprietary` tagging, and warned when a requested country produces zero open records.
+- **Local number forms, ordinals, and town-first ranking (`#85`, `src/text.rs`, `src/search.rs`, `src/world.rs`):** Added country-gated parsing for Greek spaced postcodes (`113 61`, `GR-113 61`), Bulgarian block numbers (`бл. 22Б`, `блок 19`), Maltese postcodes (`MLH 9064`) and lettered/block house numbers (`E13`, `Block 4`), Turkish numbered streets (`52-2. Sokak`), Spanish `S/N` and Balkan `bb`/`бб` no-number forms, Cyrillic/Georgian/Lithuanian/Polish street ordinals, Russian `к2`/`с2` and single Cyrillic letter suffixes, town-before-street swap guards, city-over-province tie-breaking, and multi-shard routing for queries ending in a street kind.
+
+### Maintenance
+- **Dependencies & container base (`#86`, `#87`, `#88`):** Bumped `zstd` (`0.14.5` -> `0.14.6`), optional `mimalloc` (`0.1.52` -> `3.7.3`), and the `Dockerfile` `rust:1-alpine` pinned digest.
+
 ## 0.2.19 (2026-12-23)
 
 Fixes the live autocomplete drop on two-token `<housenumber> <street_type>` queries (`100 avenue`, `100 boulevard`, `100 place`, `#80`, thanks @heldchen), and switches Slovakia (`sk`) from Overture Maps to direct ingestion of the official Slovak Ministry of Interior address register (`Register adries`, CC0, `#81`, thanks @nodrock). 100% compatible with existing `v3` and `v4` shards; the `#80` autocomplete fix and date-street query spacing take effect immediately at query time without rebuilding.
