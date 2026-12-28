@@ -868,6 +868,8 @@ struct GeoProps<'a> {
     #[serde(default, borrow)]
     region: OptStr<'a>,
     #[serde(default, borrow)]
+    postal_city: OptStr<'a>,
+    #[serde(default, borrow)]
     address_levels: Option<Vec<AddressLevel<'a>>>,
     #[serde(default, borrow)]
     sources: Option<Vec<GeoSource<'a>>>,
@@ -889,6 +891,33 @@ fn first_str<'a>(opts: &[&'a OptStr<'a>]) -> &'a str {
         }
     }
     ""
+}
+
+/// A street of the Colombian register with its kind written out ("CL 11A" as "Calle 11A"), as OpenStreetMap and people name
+/// it, so that both sources end up on one street.
+fn co_street(street: &str) -> Option<String> {
+    let (kind, name) = street.split_once(' ')?;
+    let kind = match kind {
+        "CL" => "Calle",
+        "KR" => "Carrera",
+        "DG" => "Diagonal",
+        "TV" => "Transversal",
+        "AV" => "Avenida",
+        "AC" => "Avenida Calle",
+        "AK" => "Avenida Carrera",
+        "CT" => "Carretera",
+        "CQ" => "Circular",
+        "PJ" => "Pasaje",
+        "VT" => "Variante",
+        "AU" => "Autopista",
+        _ => return None,
+    };
+    Some(format!("{kind} {name}"))
+}
+
+/// Whether Overture's `address_levels` begin with the state, province or department in `cc`.
+fn names_state_first(cc: &str) -> bool {
+    ["au", "br", "ca", "cl", "co", "mx", "us", "uy"].iter().any(|c| cc.eq_ignore_ascii_case(c))
 }
 
 /// Streams Overture Maps Addresses or OpenAddresses GeoJSON / GeoJSONSeq / NDJSON without building a DOM tree.
@@ -924,8 +953,8 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
         let Some((lon, lat)) = resolve_coords(lon, lat, cc, None) else {
             continue;
         };
-        let street = first_str(&[&props.street, &props.openbareruimtenaam, &props.nom_voie, &props.vejnavn, &props.ulica]);
-        let number = first_str(&[&props.number, &props.housenumber, &props.huisnummer, &props.numero, &props.husnr]);
+        let mut street = first_str(&[&props.street, &props.openbareruimtenaam, &props.nom_voie, &props.vejnavn, &props.ulica]);
+        let mut number = first_str(&[&props.number, &props.housenumber, &props.huisnummer, &props.numero, &props.husnr]);
         let postcode = first_str(&[&props.postcode, &props.postal_code, &props.code_postal, &props.plz, &props.postnr]);
         let mut city = first_str(&[&props.city, &props.woonplaatsnaam, &props.nom_commune, &props.locality, &props.postnrnavn]);
         let mut district = first_str(&[&props.district, &props.suburb, &props.region]);
@@ -944,16 +973,39 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
                         count += 1;
                     }
                 }
-                // In the US the first level is the state and the town after it is often null (issue #84). Elsewhere
-                // a lone first level can be the town itself (`["Rīga", null, null]` in Latvia).
-                if count == 1 && last_at == 0 && cc.eq_ignore_ascii_case("us") {
-                    state = last;
+                // In these countries the first level is the state and the town after it is often null (issue #84).
+                // Elsewhere a lone first level can be the town itself (`["Rīga", null, null]` in Latvia).
+                if count >= 1 && names_state_first(cc) {
+                    if let Some(first) = levels.first().and_then(|l| l.0.as_deref()).map(str::trim).filter(|s| !s.is_empty()) {
+                        state = crate::text::state_code_name(cc, first).unwrap_or(first);
+                    }
+                    if last_at > 0 {
+                        city = last;
+                    }
                 } else if count >= 1 {
                     city = last;
                 }
                 if district.is_empty() && count >= 3 {
                     district = prev;
                 }
+            }
+            // (a row that names no town often still has the town of its postcode)
+            if city.is_empty() {
+                city = first_str(&[&props.postal_city]);
+            }
+        }
+        // Brazil's register keeps the other number a house is known by in brackets ("147 (ou 161)")
+        if cc.eq_ignore_ascii_case("br") {
+            number = number.split_once(" (ou ").map_or(number, |(n, _)| n);
+        }
+        let long_street;
+        if cc.eq_ignore_ascii_case("co") {
+            if city == "Bogotá Distrito Capital" {
+                city = "Bogotá";
+            }
+            if let Some(full) = co_street(street) {
+                long_street = full;
+                street = &long_street;
             }
         }
         if datasets.len() < 4 {

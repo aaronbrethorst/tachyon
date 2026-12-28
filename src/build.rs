@@ -118,7 +118,7 @@ pub struct RegisterAddress<'a> {
     pub postcode: &'a str,
     pub city: &'a str,
     pub district: &'a str,
-    /// keeps streets apart that name no town; empty when the register names one
+    /// keeps streets apart that name no town or no postcode; empty when the register does not name it
     pub state: &'a str,
     pub cc: &'a str,
     pub lon: f64,
@@ -1364,8 +1364,17 @@ impl Builder {
         let state = a.state.trim();
         let (x, y) = (e7(a.lon), e7(a.lat));
         let no_loc = ci.is_empty() && pc.is_empty();
-        // rows without a town are grouped by state (and by distance when they also lack a postcode)
-        let town = if ci.is_empty() { state } else { ci };
+        // rows without a town are grouped by state (and by distance when they also lack a postcode); a town alone
+        // is not enough either ("Main Street, Arlington" is in several states)
+        let in_state;
+        let town = if ci.is_empty() {
+            state
+        } else if pc.is_empty() && !state.is_empty() {
+            in_state = format!("{ci}\u{1f}{state}");
+            in_state.as_str()
+        } else {
+            ci
+        };
         let cached = self.reg_last.as_ref().and_then(|(ls, lp, lc, lid)| {
             if ls == st && lp == pc && lc == town {
                 if !no_loc {

@@ -60,7 +60,26 @@ bash scripts/fetch-registers.sh registers overture:all
 
 Each requested country is written to `registers/<cc>.ndjson.zst` in a single DuckDB S3 scan so `--register-dir` matches each file directly to its country shard.
 
-Overture labels some openly published registers `LicenseRef-Proprietary`. The export keeps four of them by dataset name: `ee/countrywide` (Estonian Land Board, CC0), `li/countrywide` (swisstopo, [open data terms](https://www.swisstopo.admin.ch/ogd-conditions), attribution), `rs/countrywide` (Republički geodetski zavod, [Serbian open data licence](https://data.gov.rs/sr/terms/), attribution) and `Stadfangaskrá` (HMS Iceland, guidelines on the reuse of public information, attribution). A country whose records are all filtered out gets no file, and the script prints a warning for it.
+Overture labels some openly published registers `LicenseRef-Proprietary`. The export keeps these by dataset name:
+
+| Dataset | Publisher | Terms |
+| --- | --- | --- |
+| `ee/countrywide` | Estonian Land Board | CC0 |
+| `li/countrywide` | swisstopo | [open data terms](https://www.swisstopo.admin.ch/ogd-conditions), attribution |
+| `rs/countrywide` | Republički geodetski zavod | [Serbian open data licence](https://data.gov.rs/sr/terms/), attribution |
+| `Stadfangaskrá` | HMS Iceland | guidelines on the reuse of public information, attribution |
+| `mx/countrywide` | INEGI | [terms of free use](https://www.inegi.org.mx/contenidos/inegi/doc/terminos_info.pdf), attribution |
+| `ca/countrywide` | Statistics Canada, National Address Register | [Statistics Canada Open Licence](https://www.statcan.gc.ca/en/reference/licence), attribution |
+| `uy/*/regionwide` | IDE Uruguay | [open data licence](https://catalogodatos.gub.uy/dataset/ide-direcciones-geograficas-del-uruguay), attribution |
+| `br/*/statewide` | IBGE, CNEFE | CC0 according to [Overture's list](https://docs.overturemaps.org/attribution/) |
+| `us/ms/statewide-west`, `us/ms/statewide-east` | MARIS, Mississippi | [no restrictions](https://maris.mississippi.edu/HTML/DATA/data_Cadastral/DataDisclaimer_2026.pdf) |
+| `us/ca/los_angeles` | Los Angeles County | [terms of use](https://egis-lacounty.hub.arcgis.com/pages/terms-of-use) |
+| `us/ny/city_of_new_york` | NYC Open Data | [no restrictions](https://www.nyc.gov/opendata/get-started/FAQs) |
+| `us/mi/oakland` | Oakland County, Michigan | open data terms on the dataset's page |
+
+Massachusetts, Minnesota, Oregon and Colorado (`us/ma`, `us/mn`, `us/or`, `us/co`) carry the same label and stay out: their publishers' pages do not clearly allow passing the data on.
+
+A country whose records are all filtered out gets no file, and the script prints a warning for it.
 
 ### 2. Direct Official National Registers (auto-detected)
 

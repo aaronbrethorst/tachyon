@@ -321,7 +321,7 @@ jobs:
           - Overture Maps Addresses (au, br, ca, cl, co, de, dk, ee, es, fi, hk, is, it, jp, li, lt, lv, mx, nc, nl, no, nz, pf, pl, pt, rs, sg, si, tw, us, uy) additionally incorporate permissive open-licensed national and subnational registers via Overture Maps Foundation (https://overturemaps.org, full per-source attribution and licenses at https://docs.overturemaps.org/attribution/), including:
             * AU: G-NAF (c) Geoscape Australia (Open G-NAF EULA via OpenAddresses)
             * BR: IBGE CNEFE (CC0 via AddressForAll)
-            * CA: Statistics Canada National Address Register (OGL Canada) and provincial open registers
+            * CA: Statistics Canada National Address Register (Statistics Canada Open Licence) and provincial open registers
             * DE: German state surveying agencies (DL-DE-BY-2.0 / DL-DE-Zero-2.0 / CC BY 4.0)
             * DK / NO / FI / IS: SDFI DAR, Kartverket (CC BY 4.0), Syke (CC BY 4.0), HMS Stadfangaskra
             * EE / LV / LT: Maa-amet (CC0), VZD (CC BY 4.0), State Enterprise Centre of Registers (CC BY 4.0)
@@ -329,7 +329,7 @@ jobs:
             * JP / TW / HK / SG: MLIT Japan (CC BY 4.0), Taiwan local civil affairs (CC BY 4.0), HK Digital Policy Office, SLA Singapore
             * MX / CL / CO / UY: INEGI Libre Uso, INE Chile (CC BY 4.0), DANE (CC BY 4.0), IDE Uruguay
             * NL / NZ / PL / SI / RS / LI / NC / PF: Kadaster BAG (CC0), LINZ (CC BY 4.0), GUGiK PRG, GURS (CC BY 4.0), RGZ, LLV (OGD v2), New Caledonia & French Polynesia (Etalab 2.0)
-            * US: USDOT National Address Database, NYC Open Data, and permissive state/county open registers (Public Domain / CC0 / CC BY 4.0 / PDDL; proprietary, non-commercial, and revocable sources excluded)
+            * US: USDOT National Address Database, NYC Open Data, Los Angeles County, Oakland County (MI), MARIS (MS), and permissive state/county open registers (Public Domain / CC0 / CC BY 4.0 / PDDL; proprietary, non-commercial, and revocable sources excluded)
           EOF
 
           SHARD_GROUPS=$(find shards -maxdepth 1 -name '*.idx' -printf '%f\n' | sed -E 's/(\.[0-9]+)?\.idx$//' | sort -u)

@@ -470,7 +470,14 @@ fetch_overture() {
   #   rs/countrywide  Republicki geodetski zavod, Serbian open data licence (https://data.gov.rs/sr/terms/)
   #   Stadfangaskra   HMS Iceland, guidelines on the reuse of public information (attribution)
   #   li/countrywide  swisstopo official directory of building addresses, open data terms (attribution)
-  local open_datasets="'ee/countrywide','li/countrywide','rs/countrywide','Stadfangaskrá'"
+  #   mx/countrywide  INEGI, terms of free use (https://www.inegi.org.mx/contenidos/inegi/doc/terminos_info.pdf, attribution)
+  #   ca/countrywide  Statistics Canada National Address Register, Statistics Canada Open Licence (attribution)
+  #   uy/*/regionwide IDE Uruguay, open data licence of Uruguay (attribution)
+  #   br/*/statewide  IBGE CNEFE, CC0 according to Overture's list
+  #   us/ms/*         Mississippi (MARIS), no restrictions on use
+  #   us/mi/oakland, us/ca/los_angeles, us/ny/city_of_new_york  open data terms of the counties and of NYC
+  local open_datasets='(ee|li|rs|mx|ca)/countrywide|Stadfangaskrá|uy/[a-z]{2}/regionwide|br/[a-z]{2}/statewide'
+  open_datasets+='|us/ms/statewide-(west|east)|us/mi/oakland|us/ca/los_angeles|us/ny/city_of_new_york'
   echo "Exporting Overture Maps Addresses ($release, excluding proprietary licenses) for $ccs to per-country $OUT/<cc>.ndjson.zst..."
   duckdb -c "
     INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs;
@@ -486,6 +493,7 @@ fetch_overture() {
             'street', street,
             'number', number,
             'postcode', postcode,
+            'postal_city', postal_city,
             'address_levels', address_levels,
             'sources', sources
           )
@@ -493,7 +501,7 @@ fetch_overture() {
       FROM read_parquet('s3://overturemaps-us-west-2/release/${release}/theme=addresses/type=address/*', filename=true, hive_partitioning=1)
       WHERE country IN ('${sql_list}')
         AND NOT list_contains(list_transform(sources, lambda s:
-          (contains(lower(coalesce(s.license, '')), 'proprietary') AND coalesce(s.dataset, '') NOT IN (${open_datasets}))
+          (contains(lower(coalesce(s.license, '')), 'proprietary') AND NOT regexp_full_match(coalesce(s.dataset, ''), '${open_datasets}'))
           OR contains(lower(coalesce(s.license, '')), 'noncommercial')
           OR contains(lower(coalesce(s.license, '')), 'non-commercial')
           OR contains(lower(coalesce(s.license, '')), 'by-nc')

@@ -688,6 +688,19 @@ pub(crate) fn eq_norm_num(raw: &str, norm: &str) -> bool {
     raw.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).eq(norm.chars())
 }
 
+/// Whether the street of the query has no word of its own, only its kind and directions ("Calle 42", "N 3525 W",
+/// "County Road 400 N"). Without a comma nothing separates the town from the street, so one or two other words may be it.
+fn kind_or_dir_only(words: &[&str], langs: u64, kind_mask: u32, after_comma_mask: u32) -> bool {
+    let own = words.iter().enumerate().take(32).filter(|&(i, w)| {
+        kind_mask & (1 << i) == 0
+            && after_comma_mask & (1 << i) == 0
+            && w.chars().count() > 2
+            && !text::is_direction(w, langs)
+            && !matches!(*w, "county" | "state" | "township")
+    });
+    own.count() <= if after_comma_mask == 0 { 3 } else { 0 }
+}
+
 /// The block ("22б") of a Bulgarian block number, typed or stored ("бл. 22Б", "Блок 22Б"), normalised.
 fn bg_block(num: &str) -> Option<String> {
     let n = norm_num(num);
@@ -1827,7 +1840,21 @@ fn run(
     let last_short = nums.iter().rposition(|n| (1..=3).contains(&n.1));
     let is_house = |k: usize, n: &str| Some(k) == last_short && words.contains(&n);
     let num_word: Vec<u32> = nums.iter().enumerate().map(|(k, n)| dict.find(&n.0).filter(|_| !is_house(k, &n.0)).unwrap_or(NONE)).collect();
-    let has_num_word = num_word.iter().any(|&w| w != NONE);
+    // "Calle 27-D": the name's words are "27" and "d", the query's number is "27d"
+    let num_split: Vec<(u32, u32)> = nums
+        .iter()
+        .map(|(n, digits)| {
+            let (d, l) = n.split_at((*digits).min(n.len()));
+            if d.is_empty() || l.len() != 1 || !l.as_bytes()[0].is_ascii_alphabetic() {
+                return (NONE, NONE);
+            }
+            match (dict.find(d), dict.find(l)) {
+                (Some(d), Some(l)) => (d, l),
+                _ => (NONE, NONE),
+            }
+        })
+        .collect();
+    let has_num_word = num_word.iter().any(|&w| w != NONE) || num_split.iter().any(|w| w.0 != NONE);
     // Synthetic postcode postings (`\x1f<norm_pc>`): O(1) Bloom check + zero-alloc dict lookup.
     // On older shards without postcode postings this skips immediately via the Bloom filter.
     let mut pc_word: [(u8, u32); 4] = [(0, NONE); 4];
@@ -2249,6 +2276,43 @@ fn run(
             }
         }
     }
+    // A street that only its number names ("Calle 42 480, Mérida", "Carrera 7 # 15-90, Bogotá", "6833 N 3525 W, Cedar
+    // City"): its words are only the kind and the town, both too common to start from, so start from the entries
+    // that carry the number in their name and lie in the town or have the postcode.
+    if has_num_word && nums.len() >= 2 && kind_or_dir_only(words, langs, kind_mask | connector_mask, after_comma_mask) {
+        let is_skip = |i: usize| i >= 32 || (kind_mask | admin_qual_mask | state_abbr_mask | connector_mask) & (1 << i) != 0;
+        let town = (0..nt)
+            .filter(|&i| !is_skip(i) && !exp[i].places.is_empty() && exp[i].place_bytes <= 2 * COMMON_WALK)
+            .min_by_key(|&i| exp[i].place_bytes);
+        for (k, (&whole, split)) in num_word.iter().zip(&num_split).enumerate() {
+            if pc_word[..n_pc_word].iter().any(|p| p.0 as usize == k) {
+                continue;
+            }
+            set.clear();
+            let mut held = false;
+            for id in [whole, split.0] {
+                if id != NONE && s.post_bytes(id, id + 1) <= 2 * COMMON_WALK {
+                    held = true;
+                    s.postings(id).take(SET_IDS / 2).for_each(|e| set.add(e));
+                }
+            }
+            if !held {
+                continue;
+            }
+            for &(_, pc_id) in &pc_word[..n_pc_word] {
+                near.extend(s.postings(pc_id).take(SET_IDS).filter(|&e| set.has(e)));
+            }
+            if let Some(i) = town {
+                for &a in &exp[i].places {
+                    Shard::walk_adm_members_raw(adm_off, adm_data, a, |e| {
+                        if set.has(e) && near.len() < MAX_CANDIDATES {
+                            near.push(e);
+                        }
+                    });
+                }
+            }
+        }
+    }
     // Issue #28 & lettered postcodes (e.g. "9490 Vaduz", "1012 AB"): a 3+ digit number that appears in the
     // dictionary (such as a `place=postcode` feature whose name is the postcode) is gathered alongside text words
     // so locality-qualified or mixed postcode queries find the postcode feature itself.
@@ -2365,6 +2429,8 @@ fn run(
     let mut toks = [0u32; 96];
     let mut buf = String::new();
     let block = s.meta.cc == "jp";
+    // (in Colombia "15-90" is 90 m past the 15th street)
+    let no_range = block || s.meta.cc == "co";
     let mut dup_mask = 0u32;
     for i in 0..nt.min(32) {
         if words.iter().filter(|&&w| w == words[i]).count() >= 2 {
@@ -2485,6 +2551,18 @@ fn run(
                                 exact |= 1 << j;
                             }
                             break;
+                        }
+                    }
+                    if j + 1 < nw {
+                        for (k, &(d, l)) in num_split.iter().enumerate().take(32) {
+                            if d == t && l == toks[j + 1] && num_named & (1 << k) == 0 {
+                                num_named |= 1 << k;
+                                if j + 1 < 32 {
+                                    covered |= 3 << j;
+                                    exact |= 3 << j;
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -2905,6 +2983,7 @@ fn run(
 
         // ---- house numbers and postcodes
         let mut num = NONE;
+        let mut house_k = usize::MAX;
         let mut exact_house = false;
         // other places with the number that was found (two buildings, or two villages of one municipality)
         let mut places: Vec<(u32, i32, i32)> = Vec::new();
@@ -3042,7 +3121,7 @@ fn run(
                         }
                     } else if h.n < lead {
                         // (in Japan "9-1" is block 9, house 1, never the houses 9 to 1)
-                        if found.is_none() && !block && in_range(h.rest, h.n, lead) {
+                        if found.is_none() && !no_range && in_range(h.rest, h.n, lead) {
                             found = Some((i, 0.8, h.x, h.y));
                         }
                         if want_interp && h.n > 0 {
@@ -3126,6 +3205,7 @@ fn run(
                         }
                     }
                     num = i;
+                    house_k = k;
                     exact_house = bonus >= 1.2;
                     (hx, hy) = (x, y);
                     score += if street_typo { bonus * 0.4 } else { bonus };
@@ -3189,6 +3269,14 @@ fn run(
             // ("S/N" and "bb" say that there is no number to find)
             if !text::is_no_number(q) {
                 missing += 1;
+            }
+        }
+        // "Calle 13 19" is house 19 of Calle 13, not house 13 of Calle 19, and "1948 Road 4200" is house 1948.
+        if num != NONE && num_named != 0 {
+            let street_k = num_named.trailing_zeros() as usize;
+            let street_first = langs & (text::ES | text::PT) != 0;
+            if (street_first && house_k < street_k) || (langs & text::EN != 0 && !street_first && street_k < house_k) {
+                score -= 0.15;
             }
         }
         // "Corso Cavour 33, Verona" is in the city of Verona before Zevio, which lies in the province of Verona. Only
