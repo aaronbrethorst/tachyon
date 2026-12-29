@@ -840,6 +840,8 @@ struct GeoProps<'a> {
     #[serde(default, borrow)]
     number: OptStr<'a>,
     #[serde(default, borrow)]
+    unit: OptStr<'a>,
+    #[serde(default, borrow)]
     housenumber: OptStr<'a>,
     #[serde(default, borrow)]
     huisnummer: OptStr<'a>,
@@ -921,9 +923,18 @@ fn co_street(street: &str) -> Option<String> {
     Some(format!("{kind} {name}"))
 }
 
+/// Full-width digits and letters as the usual ones.
+fn half_width(s: &str) -> Cow<'_, str> {
+    let wide = |c: char| matches!(c, '０'..='９' | 'Ａ'..='Ｚ' | 'ａ'..='ｚ');
+    if !s.contains(wide) {
+        return Cow::Borrowed(s);
+    }
+    s.chars().map(|c| if wide(c) { char::from_u32(c as u32 - 0xFEE0).unwrap_or(c) } else { c }).collect::<String>().into()
+}
+
 /// Whether Overture's `address_levels` begin with the state, province or department in `cc`.
 fn names_state_first(cc: &str) -> bool {
-    ["au", "br", "ca", "cl", "co", "mx", "us", "uy"].iter().any(|c| cc.eq_ignore_ascii_case(c))
+    ["au", "br", "ca", "cl", "co", "jp", "mx", "us", "uy"].iter().any(|c| cc.eq_ignore_ascii_case(c))
 }
 
 /// A commune of New Caledonia as the map writes it; its address register has neither accents nor hyphens.
@@ -1017,6 +1028,12 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
         };
         let mut street = first_str(&[&props.street, &props.openbareruimtenaam, &props.nom_voie, &props.vejnavn, &props.ulica]);
         let mut number = first_str(&[&props.number, &props.housenumber, &props.huisnummer, &props.numero, &props.husnr]);
+        // Taiwan's and Japan's registers write some digits in full width ("１０號", "湧光路４３０巷"), the map does not
+        let (half_street, half_number);
+        if cc.eq_ignore_ascii_case("tw") || cc.eq_ignore_ascii_case("jp") {
+            (half_street, half_number) = (half_width(street), half_width(number));
+            (street, number) = (&half_street, &half_number);
+        }
         let postcode = first_str(&[&props.postcode, &props.postal_code, &props.code_postal, &props.plz, &props.postnr]);
         let mut city = first_str(&[&props.city, &props.woonplaatsnaam, &props.nom_commune, &props.locality, &props.postnrnavn]);
         let mut district = first_str(&[&props.district, &props.suburb, &props.region]);
@@ -1044,6 +1061,15 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
                     if last_at > 0 {
                         city = last;
                     }
+                } else if count >= 2 && cc.eq_ignore_ascii_case("tw") {
+                    // "臺北市, 松山區, 復建里" is a city, its district and a village; "嘉義縣, 水上鄉, 水上村" a county and its town
+                    let level = |i: usize| levels.get(i).and_then(|l| l.0.as_deref()).map_or("", str::trim);
+                    if level(0).ends_with('市') {
+                        (city, district) = (level(0), level(1));
+                    } else {
+                        (state, city) = (level(0), level(1));
+                    }
+                    count = 0;
                 } else if count == 2 && cc.eq_ignore_ascii_case("nz") {
                     // the town, then its suburb ("Hamilton", "Hillcrest")
                     city = prev;
@@ -1060,6 +1086,22 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
             // (a row that names no town often still has the town of its postcode)
             if city.is_empty() {
                 city = first_str(&[&props.postal_city]);
+            }
+        }
+        // Taiwan's register has the second part of a number and the floor in one field ("49" and "之2號四樓"), or
+        // only the second part ("49號" and "之2")
+        let whole_number;
+        if cc.eq_ignore_ascii_case("tw") {
+            let unit = half_width(props.unit.as_trimmed().unwrap_or(""));
+            let house = number.trim_end_matches(['號', '号']);
+            let part = match unit.split_once('號') {
+                Some((part, _)) if house.len() == number.len() => part,
+                None if unit.strip_prefix('之').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) => &unit,
+                _ => "",
+            };
+            if !part.is_empty() {
+                whole_number = format!("{house}{part}號");
+                number = &whole_number;
             }
         }
         // Brazil's register keeps the other number a house is known by in brackets ("147 (ou 161)")
@@ -1723,6 +1765,38 @@ mod tests {
         ] {
             assert_eq!(without_capitals(shouted), name);
         }
+    }
+
+    #[test]
+    fn registers_of_east_asia_name_city_district_and_whole_number() {
+        let dir = std::env::temp_dir().join(format!("tachyon-reg-east-asia-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read_one = |cc: &str, street: &str, number: &str, unit: &str, levels: [&str; 3]| {
+            let p = dir.join(format!("{cc}.ndjson"));
+            let levels = levels.iter().filter(|l| !l.is_empty()).map(|l| format!("{{\"value\":\"{l}\"}}")).collect::<Vec<_>>().join(",");
+            let text = format!(
+                "{{\"type\":\"Feature\",\"geometry\":{{\"type\":\"Point\",\"coordinates\":[121.2,25.0]}},\"properties\":{{\"country\":\"{cc}\",\"street\":\"{street}\",\"number\":\"{number}\",\"unit\":\"{unit}\",\"address_levels\":[{levels}]}}}}\n"
+            );
+            std::fs::write(&p, text).unwrap();
+            let mut streets = Vec::new();
+            read(&p, cc, |s| streets.push(s)).unwrap();
+            let s = streets.remove(0);
+            (s.names[0].clone(), s.numbers[0].0.clone(), s.city, s.district)
+        };
+        let own = |t: [&str; 4]| (t[0].to_string(), t[1].to_string(), t[2].to_string(), t[3].to_string());
+        // digits in full width, and a village that nobody writes
+        let taoyuan = read_one("tw", "湧光路４３０巷", "１０號", "", ["桃園市", "平鎮區", "湧光里"]);
+        assert_eq!(taoyuan, own(["湧光路430巷", "10號", "桃園市", "平鎮區"]));
+        // the second part of the number stands with the floor, or alone
+        for (number, unit) in [("49", "之2號四樓"), ("49號", "之2")] {
+            let miaoli = read_one("tw", "北坑", number, unit, ["苗栗縣", "頭屋鄉", "北坑村"]);
+            assert_eq!(miaoli, own(["北坑", "49之2號", "頭屋鄉", ""]));
+        }
+        let floor = read_one("tw", "平海路", "33號", "四樓", ["高雄市", "路竹區", "甲北里"]);
+        assert_eq!(floor.1, "33號");
+        let tottori = read_one("jp", "南町", "458", "", ["鳥取県", "鳥取市", ""]);
+        assert_eq!(tottori, own(["南町", "458", "鳥取市", ""]));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

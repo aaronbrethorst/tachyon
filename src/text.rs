@@ -97,7 +97,9 @@ pub fn country_langs(cc: &str) -> u64 {
         "be" => NL | FR,
         "nl" | "sr" => NL,
         "fr" | "mc" | "sn" | "ci" | "ml" | "bf" | "ne" | "tg" | "bj" | "cm" | "ga" | "cg" | "cd" | "mg" | "ht" => FR,
-        "gb" | "ie" | "us" | "au" | "nz" | "za" | "in" | "sg" | "ng" | "gh" | "ke" | "jm" | "im" | "gg" | "je" => EN,
+        "gb" | "ie" | "us" | "au" | "nz" | "za" | "in" | "ng" | "gh" | "ke" | "jm" | "im" | "gg" | "je" => EN,
+        // (streets in English beside those of the country's own language)
+        "bd" | "bt" | "kh" | "lk" | "mm" | "mv" | "np" | "pk" | "cn" | "tw" => EN,
         // (the island states of the Pacific)
         "fj" | "pg" | "sb" | "ws" | "to" | "fm" | "mh" | "pw" | "ki" | "nr" | "tv" | "ck" | "nu" | "tk" | "pn" => EN,
         "vu" => EN | FR,
@@ -127,9 +129,11 @@ pub fn country_langs(cc: &str) -> u64 {
         "lt" => LT,
         "lv" => LV,
         "ee" => ET,
-        "id" | "my" | "bn" => ID,
+        "id" => ID,
+        "my" | "bn" | "sg" => ID | EN,
         "vn" => VI,
-        "sa" | "ae" | "eg" | "ma" | "dz" | "tn" | "jo" | "lb" | "iq" | "kw" | "qa" | "bh" | "om" | "ye" | "sy" | "ly" | "ps" | "sd" => AR,
+        "sa" | "ae" | "jo" | "lb" | "kw" | "qa" | "bh" | "om" => AR | EN,
+        "eg" | "ma" | "dz" | "tn" | "iq" | "ye" | "sy" | "ly" | "ps" | "sd" => AR,
         "il" => HE | AR,
         "uz" => UZ | RU,
         "az" => AZ,
@@ -162,6 +166,8 @@ const HALFWIDTH_KANA: [char; 56] = [
     'め', 'も', 'や', 'ゆ', 'よ', 'ら', 'り', 'る', 'れ', 'ろ', 'わ', 'ん',
 ];
 
+const APOSTROPHES: [char; 6] = ['\'', '`', '\u{2bb}', '\u{2bc}', '\u{2018}', '\u{2019}'];
+
 /// Lower case, accents off, anything but letters and digits a space, single spaces.
 pub fn fold(t: &str) -> String {
     if t.is_ascii() {
@@ -191,6 +197,10 @@ pub fn fold(t: &str) -> String {
         'ł' => out.push('l'),
         'đ' | 'ð' => out.push('d'),
         'ı' => out.push('i'),
+        // (Azerbaijani, which people type as e)
+        'ə' => out.push('e'),
+        // (Taiwan writes both)
+        '臺' => out.push('台'),
         'ħ' => out.push('h'),
         'ŧ' => out.push('t'),
         // Arabic and Persian letters written several ways
@@ -234,8 +244,8 @@ pub fn fold(t: &str) -> String {
         let c = if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c };
         if c.is_ascii() {
             put(c, &mut out);
-        } else if (c as u32) < 0x900 {
-            // Latin, Greek, Cyrillic, Hebrew, Arabic: decomposed, the accents and vowel points dropped
+        } else if (c as u32) < 0x900 || matches!(c as u32, 0x1E00..=0x1FFF) {
+            // Latin (Vietnamese too), Greek, Cyrillic, Hebrew, Arabic: decomposed, the accents and vowel points dropped
             for d in std::iter::once(c).nfd() {
                 if !is_combining_mark(d) {
                     put(d, &mut out);
@@ -722,6 +732,20 @@ pub fn directional_alts(w: &str, langs: u64) -> &'static [&'static str] {
     if langs == 0 || w.len() > 14 {
         return &[];
     }
+    // (before English: "Spg 61" is a simpang of Brunei, not a spring)
+    if langs & ID != 0 {
+        match w {
+            "jl" | "jln" => return &["jalan"],
+            "jalan" => return &["jl"],
+            "gg" => return &["gang"],
+            "gang" => return &["gg"],
+            "lrg" | "lor" => return &["lorong"],
+            "lorong" => return &["lrg", "lor"],
+            "spg" => return &["simpang"],
+            "simpang" => return &["spg"],
+            _ => {}
+        }
+    }
     if langs & EN != 0 && w.len() <= 9 {
         match w {
             "n" => return &["north"],
@@ -763,17 +787,6 @@ pub fn directional_alts(w: &str, langs: u64) -> &'static [&'static str] {
     }
     // Countries where OSM itself mixes abbreviated ("Jl.", "g.") and full ("Jalan", "gatvė") street types:
     // expand bidirectionally at query time so both forms match on existing shards without rebuilding.
-    if langs & ID != 0 {
-        match w {
-            "jl" | "jln" => return &["jalan"],
-            "jalan" => return &["jl"],
-            "gg" => return &["gang"],
-            "gang" => return &["gg"],
-            "lrg" => return &["lorong"],
-            "lorong" => return &["lrg"],
-            _ => {}
-        }
-    }
     if langs & LT != 0 {
         match w {
             "g" => return &["gatve"],
@@ -1207,6 +1220,10 @@ fn normalize_cyrillic_hyphen_abbr(t: &str) -> String {
             "пр-т" => Some("проспект"),
             "б-р" => Some("бульвар"),
             "пр-д" => Some("проезд"),
+            // Kazakh and Mongolian
+            "к-сі" => Some("көшесі"),
+            "д-лы" => Some("даңғылы"),
+            "гдж" => Some("гудамж"),
             _ => None,
         };
         if let Some(r) = repl {
@@ -1226,10 +1243,18 @@ pub fn words(t: &str, langs: u64) -> Vec<String> {
 /// Like `words`, optionally keeping the last word unexpanded across short->long abbreviation rules
 /// (`preserve_last_short`) so live autocomplete prefixes (`7000 Ch` -> `Chur`) are not rewritten into street types.
 pub fn words_query(t: &str, langs: u64, preserve_last_short: bool) -> Vec<String> {
+    // (the turned comma of Uzbek is a part of the letter: "koʻchasi", which people write "ko'chasi")
+    let joined;
+    let t = if langs & UZ != 0 && t.contains(APOSTROPHES) {
+        joined = t.replace(APOSTROPHES, "");
+        joined.as_str()
+    } else {
+        t
+    };
     // (full-width digits, dashes between digits, and Japanese block numbers written in kanji)
     let folded = if t.is_ascii() {
         fold(t)
-    } else if langs & (RU | UK | KK | BG) != 0 && t.contains('-') {
+    } else if (langs & (RU | UK | KK | BG) != 0 && t.contains('-')) || t.contains("гдж") {
         fold(&normalize_numbers(&normalize_cyrillic_hyphen_abbr(t)))
     } else {
         fold(&normalize_numbers(t))
@@ -1330,16 +1355,16 @@ pub fn normalize_numbers(q: &str) -> String {
         .chars()
         .map(|c| match c as u32 {
             0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            _ => c,
+            _ => crate::asia::ascii_digit(c),
         })
         .collect();
-    // kanji numerals before 丁目, 番地, 番 or 号
+    // kanji numerals before 丁目, 番地, 番, 号, 条 or 段
     let mut i = 0;
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
     while i < chars.len() {
         let limit = (i + 4).min(chars.len());
         let j = (i..limit).find(|&k| !(KANJI_DIGITS.contains(chars[k]) || chars[k] == '十')).unwrap_or(limit);
-        if j > i && j - i <= 3 && j < chars.len() && matches!(chars[j], '丁' | '番' | '号') {
+        if j > i && j - i <= 3 && j < chars.len() && matches!(chars[j], '丁' | '番' | '号' | '条' | '段') {
             if let Some(n) = kanji_number(&chars[i..j]) {
                 out.extend(n.to_string().chars());
                 i = j;
@@ -1494,10 +1519,14 @@ pub enum PostcodeMode {
     Andes,
     /// Ecuador (as `Andes`, and the numbers of Quito written apart: `E12 203`, `E8 - 126`)
     Ec,
+    /// South and West Asia (streets named by a number, lettered and labelled house numbers: `asia::roles`)
+    Asia,
+    /// China, Japan, Taiwan (addresses without spaces: `asia::split_joined`)
+    Han,
 }
 
 impl PostcodeMode {
-    pub const COUNT: usize = 17;
+    pub const COUNT: usize = 19;
 
     #[inline]
     pub fn from_cc(cc: &str) -> Self {
@@ -1518,6 +1547,9 @@ impl PostcodeMode {
             "bo" | "gy" | "pe" | "ve" => Self::Andes,
             "ec" => Self::Ec,
             "ba" | "hr" | "me" | "mk" | "rs" => Self::Bb,
+            "ae" | "af" | "am" | "az" | "bd" | "bh" | "bn" | "id" | "in" | "iq" | "ir" | "jo" | "kh" | "kw" | "la" | "lb" | "lk" | "mm"
+            | "mv" | "my" | "np" | "om" | "ph" | "pk" | "ps" | "qa" | "sa" | "sg" | "sy" | "th" | "uz" | "vn" | "ye" => Self::Asia,
+            "cn" | "jp" | "tw" => Self::Han,
             _ => Self::Default,
         }
     }
@@ -2160,7 +2192,7 @@ fn strip_num_prefix(raw: &str) -> Option<&str> {
     }
     let rest = if let Some(r) = raw[1..].strip_prefix('°').or_else(|| raw[1..].strip_prefix('º')) {
         r
-    } else if matches!(b[1], b'r' | b'R' | b'o' | b'O') && b.get(2) == Some(&b'.') {
+    } else if matches!(b[1], b'r' | b'R' | b'o' | b'O') && matches!(b.get(2), Some(b'.' | b':')) {
         &raw[3..]
     } else {
         return None;
@@ -2216,13 +2248,14 @@ fn is_standalone_num_prefix(raw: &str, seg_has_text: bool) -> bool {
         || clean.eq_ignore_ascii_case("nr.")
         || clean.eq_ignore_ascii_case("nr")
         || clean.eq_ignore_ascii_case("no.")
+        || clean.eq_ignore_ascii_case("no:")
         || (seg_has_text && clean.eq_ignore_ascii_case("no"))
 }
 
 /// Apartment / unit designator (`Depto 503`, `Apt 4`, `Top 5`, `Stiege 2`, `Tür 12`, `Whg 4`, `Suite 200`,
 /// `Ste 400`, `Ste G`, `Unit 5`, `Piso 3`, `Of 204`, Swedish `Lgh 1302`, Russian `оф. 140`/`пом. 1008`/`кв. 5`/
 /// `стр. 20`, Brazilian `Loja A`/`Sala 204`) stripped only after a house number was already seen in the query.
-fn is_unit_label(t: &str) -> bool {
+pub(crate) fn is_unit_label(t: &str) -> bool {
     t.eq_ignore_ascii_case("depto")
         || t.eq_ignore_ascii_case("dpto")
         || t.eq_ignore_ascii_case("dept")
@@ -2307,6 +2340,16 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         &owned
     };
     let q = strip_leading_district_prefix(q);
+    let apart;
+    let q = if mode == PostcodeMode::Han {
+        apart = crate::asia::split_joined(q);
+        &*apart
+    } else if mode == PostcodeMode::Asia {
+        apart = crate::asia::write_out_moo(q);
+        &*apart
+    } else {
+        q
+    };
     let joined;
     let q = if mode == PostcodeMode::Mx && has_sn_with_more(q) {
         joined = join_sn(q);
@@ -2317,7 +2360,18 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     let mut out = Parsed::default();
     let mut num_at = None;
     let mut n_nums = 0;
-    for raw_seg in q.split_inclusive([',', ';']) {
+    let roles = if matches!(mode, PostcodeMode::Asia | PostcodeMode::Han) {
+        let segs: Vec<Vec<&str>> =
+            q.split_inclusive([',', ';']).map(|s| s.trim_end_matches([',', ';']).split_whitespace().collect()).collect();
+        if mode == PostcodeMode::Han {
+            crate::asia::han_roles(&segs)
+        } else {
+            crate::asia::roles(&segs)
+        }
+    } else {
+        Vec::new()
+    };
+    for (seg_no, raw_seg) in q.split_inclusive([',', ';']).enumerate() {
         let ends_comma = raw_seg.ends_with(',');
         let seg = raw_seg.trim_end_matches([',', ';']);
         let tokens: Vec<&str> = seg.split_whitespace().collect();
@@ -2356,6 +2410,25 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 attach_letter = false;
                 attach_block = false;
                 continue;
+            }
+            match roles.get(seg_no).and_then(|r| r.get(idx)) {
+                Some(crate::asia::Role::Text) => {
+                    out.text.push_str(raw);
+                    out.text.push(' ');
+                    seg_has_text = true;
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+                Some(crate::asia::Role::Number(n, lead)) => {
+                    out.nums.push((n.clone(), *lead));
+                    last_hn_idx = Some(idx);
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+                Some(crate::asia::Role::Skip) => continue,
+                _ => {}
             }
             // A UK postcode ("G2 2ND", "SW1A 2AA", "G22ND") is a postcode, not a word: its outward code starts
             // with a letter, and as a word it is in no entry, so no address that holds it would match.
@@ -2502,7 +2575,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         continue;
                     }
                 }
-                PostcodeMode::Default | PostcodeMode::Pl | PostcodeMode::Co => {}
+                PostcodeMode::Default | PostcodeMode::Pl | PostcodeMode::Co | PostcodeMode::Asia | PostcodeMode::Han => {}
                 // Australian land without a house number yet has the number of its lot ("Lot 4 Marion Road")
                 PostcodeMode::UnitSlash => {
                     let lot = next.map(|n| n.trim_matches(|c: char| !c.is_alphanumeric())).filter(|n| {
@@ -4098,6 +4171,17 @@ fn has_ordinal_without_space(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn asian_short_forms_and_letters() {
+        assert_eq!(words("Замчдын гдж", 0), words("Замчдын гудамж", 0));
+        assert_eq!(words("Игілік к-сі", KK), words("Игілік көшесі", KK));
+        // letters with two marks (U+1E00 to U+1FFF), the Azerbaijani ə, the Uzbek ʻ
+        assert_eq!(words("Đường Nguyễn Huệ", VI), words("duong nguyen hue", VI));
+        assert_eq!(words("Əhməd Rəcəbli", AZ), words("Ehmed Recebli", AZ));
+        assert_eq!(words("Navoiy koʻchasi", UZ), words("Navoiy ko'chasi", UZ));
+        assert_eq!(directional_alts("spg", ID | EN), &["simpang"]);
+    }
+
     #[test]
     fn parses_uk_postcodes() {
         let p = parse("227 West George Street, G2 2ND Glasgow");
