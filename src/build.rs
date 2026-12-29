@@ -923,6 +923,18 @@ struct Numbers {
     last_adm: Option<u32>,
     last_postcode: u32,
     last_street: Option<(u32, u32)>,
+    towns: RegisterTowns,
+}
+
+/// The towns of New Zealand's address register. The map names a local board where people write the town ("Mount
+/// Wellington, Maungakiekie-Tāmaki" is in Auckland), so its objects take the register's town of their suburb. Suburbs
+/// of several towns have the same name (Avondale is in Auckland and in Christchurch): the nearest one is meant.
+#[derive(Default)]
+struct RegisterTowns {
+    /// folded name of a suburb -> its towns and where it is
+    of_suburb: HashMap<String, Vec<(u32, i32, i32)>>,
+    /// (town, suburb) -> the map's names of that town, which find it as well
+    also: BTreeMap<(u32, u32), Vec<u32>>,
 }
 
 impl Numbers {
@@ -938,7 +950,31 @@ impl Numbers {
             last_adm: None,
             last_postcode: 0,
             last_street: None,
+            towns: RegisterTowns::default(),
         }
+    }
+    /// The tuple of an object of the map at (x, y), in the register's town (see `RegisterTowns`).
+    fn map_adm(&mut self, mut k: [u32; 6], x: i32, y: i32) -> u32 {
+        const SUBURB_KM: f64 = 15.0;
+        if self.towns.of_suburb.is_empty() {
+            return self.adm_of(k);
+        }
+        let (city, suburb) = (text::fold(self.strs.get(k[0])), text::fold(self.strs.get(k[1])));
+        let known = self.towns.of_suburb.get(&suburb).map(Vec::as_slice).unwrap_or(&[]);
+        if !known.iter().any(|t| text::fold(self.strs.get(t.0)) == city) {
+            let near = known.iter().map(|&(town, tx, ty)| (km(x, y, tx, ty), town)).filter(|t| t.0 < SUBURB_KM);
+            if let Some((_, town)) = near.min_by(|a, b| a.0.total_cmp(&b.0)) {
+                if text::fold(self.strs.get(town)) == suburb {
+                    k[1] = self.strs.id("");
+                }
+                let also = self.towns.also.entry((town, k[1])).or_default();
+                if !city.is_empty() && !also.contains(&k[0]) {
+                    also.push(k[0]);
+                }
+                k[0] = town;
+            }
+        }
+        self.adm_of(k)
     }
     /// How many of each there are: what a place numbered so far has added.
     fn marks(&self) -> [u32; 4] {
@@ -999,7 +1035,8 @@ impl Numbers {
                 return a;
             }
         }
-        let a = self.adm(&p.city, &p.district, &p.county, &p.state, &p.cc, &p.locality);
+        let k = [&p.city, &p.district, &p.county, &p.state, &p.cc, &p.locality].map(|t| self.strs.id(t));
+        let a = self.map_adm(k, e7(p.lon), e7(p.lat));
         self.last_adm = Some(a);
         a
     }
@@ -1042,7 +1079,8 @@ impl Numbers {
                     4 => 5,
                     _ => continue,
                 };
-                if v.is_empty() || cur[slot] == 0 {
+                // (a translation of the map's town says nothing about the register's)
+                if v.is_empty() || cur[slot] == 0 || (slot == 0 && self.strs.get(cur[0]) != p.city) {
                     continue;
                 }
                 let sid = self.strs.id(v);
@@ -1194,7 +1232,7 @@ struct Remap {
 }
 impl Remap {
     /// Takes the batch's new texts over (what is left of them is empty).
-    fn advance(&mut self, n: &mut Numbers, lb: &mut LocalBatch, marks: [u32; 4]) {
+    fn advance(&mut self, n: &mut Numbers, lb: &mut LocalBatch, marks: [u32; 4], (x, y): (i32, i32)) {
         // (the batch's next texts are looked up soon: their slots are fetched ahead)
         const AHEAD: usize = 12;
         for i in self.strs.len()..marks[0] as usize {
@@ -1211,7 +1249,7 @@ impl Remap {
         }
         for a in &lb.adms[self.adms.len()..marks[2] as usize] {
             let k = a.map(|x| self.strs[x as usize]);
-            self.adms.push(n.adm_of(k));
+            self.adms.push(n.map_adm(k, x, y));
         }
         for &(k, v) in &lb.classes[self.classes.len()..marks[3] as usize] {
             let k = (self.strs[k as usize], self.strs[v as usize]);
@@ -1226,10 +1264,14 @@ impl Remap {
             self.classes.push(c);
         }
     }
-    fn rec(&self, r: &mut Rec) {
+    fn rec(&self, n: &Numbers, r: &mut Rec) {
         let s = |x: u32| self.strs[x as usize];
         r.adm = self.adms[r.adm as usize];
-        r.city = s(r.city);
+        let city = n.adms[r.adm as usize][0];
+        if city != s(r.city) {
+            r.adm_langs.retain(|x| x.0 != 0);
+        }
+        r.city = city;
         r.county = s(r.county);
         r.state = s(r.state);
         r.postcode = s(r.postcode);
@@ -1533,6 +1575,9 @@ impl Builder {
         let pending = std::mem::take(&mut self.reg_pending);
         self.reg_map = FxMap::default();
         self.reg_norm = Interner::default();
+        if self.cc == "nz" {
+            self.name_register_towns(&pending);
+        }
         let strs = &self.n.strs;
         for id in pending {
             let d = &mut self.m.drafts[id as usize];
@@ -1548,6 +1593,30 @@ impl Builder {
             d.y = py;
             d.imp = 0.05 + 0.01 * (d.nums.len() as f32).ln_1p().min(5.0);
             self.stats.register_numbers += d.nums.len() as u64;
+        }
+    }
+
+    /// Fills `RegisterTowns` from the streets of the register.
+    fn name_register_towns(&mut self, streets: &[u32]) {
+        // (suburb, town) -> the sum of its addresses' coordinates and their number
+        let mut sums: BTreeMap<(String, u32), (i64, i64, i64)> = BTreeMap::new();
+        for &id in streets {
+            let d = &self.m.drafts[id as usize];
+            let [town, suburb, ..] = self.n.adms[d.adm as usize];
+            if self.n.strs.get(town).is_empty() {
+                continue;
+            }
+            // (a street without a suburb is in the part of the town that has the town's name)
+            let suburb = if self.n.strs.get(suburb).is_empty() { town } else { suburb };
+            let e = sums.entry((text::fold(self.n.strs.get(suburb)), town)).or_default();
+            for n in &d.nums {
+                *e = (e.0 + n.1 as i64, e.1 + n.2 as i64, e.2 + 1);
+            }
+        }
+        for ((suburb, town), (x, y, n)) in sums {
+            if n > 0 {
+                self.n.towns.of_suburb.entry(suburb).or_default().push((town, (x / n) as i32, (y / n) as i32));
+            }
         }
     }
 
@@ -1651,8 +1720,8 @@ impl Builder {
         for item in items {
             match item {
                 Item::Rec(mut r, marks) => {
-                    map.advance(&mut self.n, lb, marks);
-                    map.rec(&mut r);
+                    map.advance(&mut self.n, lb, marks, (r.x, r.y));
+                    map.rec(&self.n, &mut r);
                     self.vote(&r);
                     if r.house.is_some() || r.entry.is_some() {
                         recs.push(r);
@@ -2117,7 +2186,8 @@ impl Builder {
         let countries = &self.countries;
         let adm_list: Vec<(u32, [u32; 6])> = self.n.adms.iter().enumerate().map(|(i, a)| (i as u32, *a)).collect();
         let adm_langs_ref = &adm_langs;
-        let adm_parts = on_threads(&adm_list, par, |(i, a)| adm_words(*i, a, adm_langs_ref, strs, countries, langs));
+        let also = &self.n.towns.also;
+        let adm_parts = on_threads(&adm_list, par, |(i, a)| adm_words(*i, a, adm_langs_ref, also, strs, countries, langs));
         let adm_items: Vec<&ListWords> = adm_parts.iter().flatten().collect();
         let adm_ids = words.ids(&adm_items.iter().map(|e| (&e.texts[..], &e.hash[..])).collect::<Vec<_>>());
         let class_items: Vec<ListWords> = classes.iter().map(|&(k, v)| class_words_of(strs.get(k), strs.get(v), langs)).collect();
@@ -3307,6 +3377,7 @@ fn adm_words(
     adm_i: u32,
     a: &[u32; 6],
     adm_langs: &BTreeMap<(u32, u8, u8), u32>,
+    also: &BTreeMap<(u32, u32), Vec<u32>>,
     strs: &Interner,
     countries: &BTreeMap<String, BTreeMap<String, String>>,
     langs: u64,
@@ -3324,6 +3395,7 @@ fn adm_words(
             far_extra.push(s_id);
         }
     }
+    near_strs.extend(also.get(&(a[0], a[1])).into_iter().flatten());
     for f in near_strs {
         for w in text::words(strs.get(f), langs) {
             for w in std::iter::once(text::translit(&w)).flatten().chain(std::iter::once(w.clone())) {

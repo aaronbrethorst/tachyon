@@ -1586,6 +1586,71 @@ fn australian_register_streets_get_the_town_of_their_suburb() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The map names a local board where New Zealand's register names the town: its objects take the register's town and
+/// are found by both names.
+#[test]
+fn new_zealand_objects_take_the_registers_town() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-boards", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nz.ndjson");
+    let row = |street: &str, n: u32, lon: f64, lat: f64, levels: &str| {
+        format!(
+            "{{\"type\":\"Feature\",\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{lon},{lat}]}},\"properties\":{{\"country\":\"NZ\",\
+             \"street\":\"{street}\",\"number\":\"{n}\",\"address_levels\":{levels}}}}}\n"
+        )
+    };
+    let rows = [
+        row("Leonard Road", 7, 174.84, -36.91, r#"["Auckland","Mount Wellington"]"#),
+        row("Ngapara Street", 9, 169.38, -45.25, r#"["Alexandra","Alexandra"]"#),
+        row("Ash Street", 5, 174.69, -36.9, r#"["Auckland","Avondale"]"#),
+        row("Avondale Road", 5, 172.69, -43.5, r#"["Christchurch","Avondale"]"#),
+    ];
+    std::fs::write(&path, rows.concat()).unwrap();
+    let mut b = Builder::new("nz", text::EN);
+    tachyon::register::read_into(&path, "nz", &mut b).unwrap();
+    b.finish_registers();
+    for (id, street, city, district, lon, lat) in [
+        (1, "Leonard Road", "Maungakiekie-Tāmaki", "Mount Wellington", 174.841, -36.911),
+        (2, "Ngapara Street", "Vincent Community", "Alexandra", 169.381, -45.251),
+        // (Christchurch has a suburb of that name too)
+        (4, "Ash Street", "Whau", "Avondale", 174.691, -36.901),
+        // (far from the register's suburb the map's town stays)
+        (3, "Leonard Road", "Alexandra", "Mount Wellington", 169.4, -45.3),
+    ] {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: street.into(),
+            housenumber: "102".into(),
+            city: city.into(),
+            district: district.into(),
+            cc: "nz".into(),
+            lon,
+            lat,
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("nz.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (query, city) in [
+        ("102 Leonard Road, Mount Wellington, Auckland", "Auckland"),
+        ("102 Leonard Road, Mount Wellington, Maungakiekie-Tāmaki", "Auckland"),
+        ("102 Ngapara Street, Alexandra", "Alexandra"),
+        ("102 Ngapara Street, Alexandra, Vincent Community", "Alexandra"),
+        ("102 Leonard Road, Alexandra", "Alexandra"),
+        ("102 Ash Street, Avondale, Whau", "Auckland"),
+    ] {
+        let hits = w.search(&Query { q: query.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        assert_eq!(["housenumber", "city"].map(|k| p[k].as_str().unwrap_or("")), ["102", city], "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn us_register_state_without_a_town_is_not_the_city() {
     // issue #84: Overture's US rows are [state, town] and the town is often null

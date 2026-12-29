@@ -1506,7 +1506,7 @@ impl PostcodeMode {
             "ie" => Self::Ie,
             "pl" => Self::Pl,
             "cz" | "sk" | "se" | "gr" => Self::Spaced5,
-            "au" | "nz" => Self::UnitSlash,
+            "au" | "nz" | "fj" => Self::UnitSlash,
             "bg" => Self::Bg,
             "mt" => Self::Mt,
             "tr" => Self::Tr,
@@ -4306,6 +4306,8 @@ mod tests {
         for place in ["Lot 19, Castlemaine, Victoria, Australia", "Lot 21 Sydney"] {
             assert!(!parse_for(place, PostcodeMode::UnitSlash).nums.iter().any(|(n, _)| n.starts_with("lot")), "{place}");
         }
+        let p = parse_for("Lot 21 Wasawasa Road, Nadi", PostcodeMode::from_cc("fj"));
+        assert_eq!(p.nums.first().map(|n| n.0.as_str()), Some("lot21"));
         let p = parse_for("Parking Lot 4, Perth", PostcodeMode::UnitSlash);
         assert_eq!(p.nums, vec![("4".to_string(), 1)]);
         assert!(directional_alts("cct", EN).contains(&"circuit") && directional_alts("terrace", EN).contains(&"tce"));
