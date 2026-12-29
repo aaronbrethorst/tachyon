@@ -2457,7 +2457,9 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 }
                 PostcodeMode::Mx => {
                     // ("24 BIS", "530 (C)")
-                    let follows = last_hn_idx.is_some_and(|i| i + 1 == idx);
+                    // but not of the street's own number: "Avenida 65 BIS (Norte)", "Calle 20 BIS Norte"
+                    let street_number = idx > 1 && MX_NUMBERED.contains(&fold(tokens[idx - 2].trim_end_matches('.')).as_str());
+                    let follows = !street_number && last_hn_idx.is_some_and(|i| i + 1 == idx);
                     let suffix = t.eq_ignore_ascii_case("bis")
                         || (raw.starts_with('(') && raw.ends_with(')') && t.len() <= 2 && t.bytes().all(|b| b.is_ascii_alphabetic()));
                     if let Some((num, _)) = out.nums.last_mut().filter(|_| follows && suffix) {
@@ -3085,6 +3087,9 @@ const STREET_KIND_NL: &[&str] = &["straat", "laan", "weg", "plein", "gracht", "k
 const STREET_KIND_EN: &[&str] =
     &["st", "rd", "ave", "blvd", "dr", "ln", "ct", "sq", "pl", "way", "terrace", "crescent", "close", "parkway", "pkwy", "hwy"];
 const STREET_KIND_FR: &[&str] = &["rue", "av", "bd", "pl", "allee", "chemin", "impasse", "quai", "cours", "route", "passage", "faubourg"];
+/// Mexican streets that have a number for a name ("Avenida 65 BIS", "Privada 5").
+const MX_NUMBERED: &[&str] =
+    &["avenida", "av", "calle", "c", "andador", "and", "privada", "priv", "cerrada", "cda", "retorno", "circuito", "calzada"];
 const STREET_KIND_ES: &[&str] = &["calle", "av", "plaza", "paseo", "pasaje", "camino", "carrera", "ronda"];
 const STREET_KIND_IT: &[&str] = &["via", "viale", "pza", "corso", "largo", "vicolo", "strada"];
 const STREET_KIND_PT: &[&str] = &["r", "av", "praca", "travessa", "estrada", "alameda"];
@@ -4520,6 +4525,8 @@ mod tests {
         // Mexico: a suffix after the number or the lot
         assert_eq!(nums("Calle Felipe Villanueva 24 BIS, 06220 Cuauhtémoc", "mx")[0], "24bis");
         assert_eq!(nums("Avenida Aztecas Mz 60 Lote 21 BIS, Coyoacán", "mx")[0], "mz60lote21bis");
+        assert_eq!(nums("557 AVENIDA 65 BIS (NORTE), 77622 Cozumel", "mx"), ["557", "65", "77622"]);
+        assert_eq!(nums("AV. 65 BIS 24 BIS, 77622 Cozumel", "mx"), ["65", "24bis", "77622"]);
         assert_eq!(nums("CALLE HISPANA MZA 2 LOTE 6, Ecatepec de Morelos", "mx")[0], "mz2lote6");
         assert_eq!(nums("CALLE DURAZNO MZ29 LOTE 14, Álvaro Obregón", "mx")[0], "mz29lote14");
         assert_eq!(nums("calle san francisco de asis mz 89 lote 2 a gustavo a. madero 07188", "mx")[0], "mz89lote2a");
