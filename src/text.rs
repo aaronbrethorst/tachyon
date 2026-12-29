@@ -1468,12 +1468,14 @@ pub enum PostcodeMode {
     Us,
     /// Argentina (postcodes that begin with the province's letter: `B1650`, `C1408AAZ`)
     Ar,
-    /// Bolivia, Ecuador, Guyana, Peru, Venezuela (lettered house numbers: `N36-04`, `Oe5-551`, `F-12`, `MZ 37`, `Lote 7`)
+    /// Bolivia, Guyana, Peru, Venezuela (lettered and labelled house numbers: `F-12`, `MZ 37`, `Lote 7`, `Bloque 01`)
     Andes,
+    /// Ecuador (as `Andes`, and the numbers of Quito written apart: `E12 203`, `E8 - 126`)
+    Ec,
 }
 
 impl PostcodeMode {
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 17;
 
     #[inline]
     pub fn from_cc(cc: &str) -> Self {
@@ -1491,7 +1493,8 @@ impl PostcodeMode {
             "co" => Self::Co,
             "us" => Self::Us,
             "ar" => Self::Ar,
-            "bo" | "ec" | "gy" | "pe" | "ve" => Self::Andes,
+            "bo" | "gy" | "pe" | "ve" => Self::Andes,
+            "ec" => Self::Ec,
             "ba" | "hr" | "me" | "mk" | "rs" => Self::Bb,
             _ => Self::Default,
         }
@@ -1699,10 +1702,13 @@ pub fn is_no_number(q: &str) -> bool {
 /// Whether a number of `Parsed::nums` without leading digits is a house number ("ev148", "бл19", "block4", "e13")
 /// and not a postcode shape ("mlh9064", "ec3r7lp").
 pub fn is_text_house_number(q: &str) -> bool {
-    let labelled = ["ev", "бл", "block", "mz", "lote", "lot", "lt", "local", "km"]
+    let labelled = ["ev", "бл", "block", "mz"]
         .iter()
+        .chain(ANDEAN_LABELS)
         .any(|l| q.strip_prefix(l).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit())));
-    labelled || is_lettered_num(q) || is_no_number(q) || is_grid_num(q)
+    // ("MZ: RR-1")
+    let lettered_block = q.strip_prefix("mz").is_some_and(|d| d.len() <= 4 && d.ends_with(|c: char| c.is_ascii_digit()));
+    labelled || lettered_block || is_lettered_num(q) || is_no_number(q) || is_grid_num(q)
 }
 
 /// An Argentine postcode since 1998: the letter of the province, the old four digits and often three letters for the block.
@@ -1719,6 +1725,72 @@ fn andean_num(t: &str) -> Option<String> {
     let norm = crate::build::norm_num(t);
     let plain = t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     (plain && (is_lettered_num(&norm) || is_grid_num(&norm))).then_some(norm)
+}
+
+/// What stands in for a house number between Venezuela and Bolivia: a block, a lot, a building, a floor, a kilometre.
+const ANDEAN_LABELS: &[&str] = &[
+    "lote", "lot", "lt", "local", "km", "casa", "bloque", "edificio", "piso", "oficina", "galpon", "galpón", "bodega", "manzana",
+    "parcela", "sector", "nivel", "aula",
+];
+
+/// A lettered or labelled house number from the first of `tokens` on ("N36-04", "N 24-275", "MZ 37", "MZ: RR-1", "Bloque 01",
+/// "km180"), as the shard stores it, and how many tokens it takes. A label other than the block counts only where the
+/// address has no number yet (`first`). Only `quito` joins "E8 - 126" and "E12 203": in Peru "Asentamiento E8 76" is a street.
+fn andean_house_number(tokens: &[&str], first: bool, quito: bool) -> Option<(String, usize)> {
+    let token = |i: usize| tokens.get(i).map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()));
+    let digits = |n: &str, max: usize| (1..=max).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+    let t = token(0)?;
+    let norm = crate::build::norm_num(t);
+    let label = if norm == "mza" { "mz" } else { norm.as_str() };
+    if label == "mz" || (first && ANDEAN_LABELS.contains(&label)) {
+        let raw = token(1)?;
+        let value = crate::build::norm_num(raw);
+        let block = label == "mz" && value.len() <= 4 && value.is_ascii() && value.ends_with(|c: char| c.is_ascii_digit());
+        // ("Transversal Parcela 5-6 39" is a street and its number)
+        let whole = digits(&value, 5) && (label != "parcela" || !raw.contains('-'));
+        return (block || whole).then(|| (format!("{label}{value}"), 2));
+    }
+    // ("km180", "lote001")
+    let glued = |l: &str| norm.strip_prefix(l).is_some_and(|d| digits(d, 4));
+    if first && (glued("mz") || ANDEAN_LABELS.iter().any(|l| glued(l))) {
+        return Some((norm, 1));
+    }
+    // ("N 24-275" is written apart as often as together)
+    if is_en_cardinal_dir(t) && t.len() == 1 || t.eq_ignore_ascii_case("oe") {
+        if let Some(n) = token(1).filter(|n| n.contains('-') && n.starts_with(|c: char| c.is_ascii_digit())) {
+            return andean_num(&format!("{t}{n}")).map(|n| (n, 2));
+        }
+    }
+    let number = andean_num(t)?;
+    // (the cross street, then the distance from it)
+    if quito && is_quito_cross_street(&number) {
+        let taken = if token(1) == Some("") { 3 } else { 2 };
+        if let Some(n) = token(taken - 1).filter(|n| digits(n, 3)) {
+            return Some((format!("{number}{n}"), taken));
+        }
+    }
+    Some((number, 1))
+}
+
+/// "E12", "N17", "Oe5": a numbered cross street of Quito, normalised.
+fn is_quito_cross_street(n: &str) -> bool {
+    let d = n.strip_prefix("oe").or_else(|| n.strip_prefix(['n', 's', 'e']));
+    d.is_some_and(|d| (1..=2).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `t` is the number of a street ("Calle 4-2 39", "Calle S-1 312"): it follows the kind of street, and the house
+/// number comes after it.
+fn is_andean_street_number(prev: Option<&str>, t: &str, next: Option<&str>) -> bool {
+    let kind = prev.is_some_and(|p| {
+        let p = p.trim_end_matches('.').to_ascii_lowercase();
+        matches!(p.as_str(), "calle" | "c" | "cl" | "carrera" | "cra" | "avenida" | "ave" | "av" | "transversal" | "vereda" | "parcela")
+    });
+    let hyphenated = t.split_once('-').is_some_and(|(a, b)| {
+        let part = |p: &str| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric());
+        part(a) && part(b) && b.bytes().all(|b| b.is_ascii_digit())
+    });
+    kind && hyphenated
+        && next.is_some_and(|n| n.len() <= 6 && n.split('-').all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit())))
 }
 
 /// A rural house number of the American Midwest, normalised: its direction and distance from the origin of the county's
@@ -2322,26 +2394,18 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         continue;
                     }
                 }
-                PostcodeMode::Andes => {
+                PostcodeMode::Andes | PostcodeMode::Ec => {
                     if seg_has_text && out.comma_at.is_none() {
-                        let label = t.to_ascii_lowercase();
-                        // (a lot, a shop or a kilometre stands in for the number only where the address has none)
-                        let labelled = matches!(label.as_str(), "mz" | "mza")
-                            || (out.nums.is_empty() && matches!(label.as_str(), "lote" | "lot" | "lt" | "local" | "km"));
-                        let label = if label == "mza" { "mz" } else { label.as_str() };
-                        let mz = labelled.then(|| next.filter(|n| n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit()))).flatten();
-                        // ("N 24-275" is written with and without the space)
-                        let apart = (is_en_cardinal_dir(t) && t.len() == 1 || t.eq_ignore_ascii_case("oe"))
-                            .then(|| next.filter(|n| n.contains('-') && n.starts_with(|c: char| c.is_ascii_digit())))
-                            .flatten();
-                        let number = match (mz, apart) {
-                            (Some(n), _) => Some(crate::build::norm_num(&format!("{label}{n}"))),
-                            (_, Some(n)) => andean_num(&format!("{t}{n}")),
-                            _ => andean_num(t),
-                        };
-                        if let Some(number) = number {
+                        if is_andean_street_number(idx.checked_sub(1).map(|i| tokens[i]), t, next) {
+                            out.text.push_str(t);
+                            out.text.push(' ');
+                            attach_letter = false;
+                            attach_block = false;
+                            continue;
+                        }
+                        if let Some((number, n)) = andean_house_number(&tokens[idx..], out.nums.is_empty(), mode == PostcodeMode::Ec) {
                             out.nums.push((number, 0));
-                            skip_next = mz.is_some() || apart.is_some();
+                            skip_to = idx + n;
                             attach_letter = false;
                             attach_block = false;
                             continue;
@@ -4326,6 +4390,33 @@ mod tests {
         // a lot stands in for the number, but not next to one
         assert_eq!(nums("Goodrick street Lot 7, Corriverton", "gy"), ["lot7"]);
         assert_eq!(nums("Calle Colón 12 Local 3, Lima", "pe")[0], "12");
+        for (q, cc, want) in [
+            ("Avenida Río Coca E8 - 126, 170501 Quito", "ec", "e8126"),
+            ("Versalles N17 -190, 170401 Quito", "ec", "n17190"),
+            ("Madrid E12 203, 170525 Quito", "ec", "e12203"),
+            ("Rodrigo Chávez González MZ: RR-1, 090507 Guayaquil", "ec", "mzrr1"),
+            ("Via Alóag Latacunga lote001, 170350 Machachi", "ec", "lote001"),
+            ("Carrera Caverres Bloque 01, 8051 Ciudad Guayana", "ve", "bloque01"),
+            ("Avenida Aragua Galpón 183, 2104 Maracay", "ve", "galpón183"),
+        ] {
+            assert_eq!(nums(q, cc)[0], want, "{q}");
+            assert!(is_text_house_number(want) || want.starts_with(|c: char| c.is_ascii_digit()), "{want}");
+        }
+        // the number of a street is part of its name
+        assert_eq!(nums("Asentamiento E8 76, 04110 Majes", "pe"), ["e8", "76", "04110"]);
+        assert_eq!(nums("Calle 1 casa 5-08, 5001 Zorca", "ve")[0], "1");
+        assert_eq!(nums("Avenida Luis Tufiño Oe. 3-98, 170103 Quito", "ec")[0], "oe398");
+        for q in [
+            "C. 4-2 39, 2015 Guacara",
+            "Calle 4-2 39, 2015 Guacara",
+            "Calle S-1 39, 130214 Manta",
+            "Calle Transversal Parcela 5-6 39, 2115 Turmero",
+        ] {
+            let cc = if q.contains("Manta") { "ec" } else { "ve" };
+            assert_eq!(nums(q, cc)[0], "39", "{q}");
+        }
+        assert_eq!(nums("Calle Sucre 5-12, 3001 Barquisimeto", "ve")[0], "512");
+        assert_eq!(nums("Carrera 5-12 3001 Barquisimeto", "ve")[0], "512");
     }
     #[test]
     fn extended_global_languages() {
