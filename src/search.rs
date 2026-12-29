@@ -1157,6 +1157,34 @@ fn strip_de_place_qualifiers(words: &mut Vec<&str>, after_comma_mask: &mut u32) 
 }
 
 fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
+    let mode = text::PostcodeMode::from_cc(&s.meta.cc);
+    let out = search_shard_as(s, shard, p, memo, mode);
+    if !matches!(mode, text::PostcodeMode::Asia | text::PostcodeMode::Han) {
+        return out;
+    }
+    // "Building 38, Tegal" and "No.1 Basic Education Primary School" are names of objects. When the number read as
+    // a house is on no street, the query is read by the rules of every country too, and the better answer counts.
+    let house = |h: &Hit| h.is_street_house() || (s.ent(h.ent).kind == 2 && s.ent(h.ent).hnr != NONE);
+    if out.0.first().is_some_and(house) {
+        return out;
+    }
+    let (read, read_plain) = (parse_of(&p.q, mode), parse_of(&p.q, text::PostcodeMode::Default));
+    if read.nums == read_plain.nums {
+        return out;
+    }
+    let plain = search_shard_as(s, shard, p, memo, text::PostcodeMode::Default);
+    // (an object that has the "number" as a word of its name has more of the query than a town without the number)
+    let as_word = read_plain.nums.len() < read.nums.len();
+    let score = |r: &[Hit]| r.first().map_or(f32::NEG_INFINITY, |h| h.score);
+    if plain.1 && !plain.0.is_empty() && (as_word || score(&plain.0) > score(&out.0)) {
+        plain
+    } else {
+        out
+    }
+}
+
+/// A shard's answer when the house numbers and postcodes of the query are read by the rules of `mode`.
+fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: text::PostcodeMode) -> (Vec<Hit>, bool, bool) {
     let langs = s.effective_langs();
     let all = words_of(&p.q, langs);
     if all.is_empty() || s.n_ents == 0 {
@@ -1167,7 +1195,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     // House numbers are read from the query as typed, so "4/2" and "12-14" stay one house number: its digits and
     // letters, and how many of them are the leading number. A number inside a name ("国道266号", "US-101") is a
     // word of the text like any other.
-    let parsed = parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc));
+    let parsed = parse_of(&p.q, mode);
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let preserve_last = last_text && !p.q.trim_end().ends_with('.');
     let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);
