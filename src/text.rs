@@ -98,6 +98,9 @@ pub fn country_langs(cc: &str) -> u64 {
         "nl" | "sr" => NL,
         "fr" | "mc" | "sn" | "ci" | "ml" | "bf" | "ne" | "tg" | "bj" | "cm" | "ga" | "cg" | "cd" | "mg" | "ht" => FR,
         "gb" | "ie" | "us" | "au" | "nz" | "za" | "in" | "sg" | "ng" | "gh" | "ke" | "jm" | "im" | "gg" | "je" => EN,
+        // (the island states of the Pacific)
+        "fj" | "pg" | "sb" | "ws" | "to" | "fm" | "mh" | "pw" | "ki" | "nr" | "tv" | "ck" | "nu" | "tk" | "pn" => EN,
+        "vu" => EN | FR,
         "ph" => EN | TL,
         "ca" => EN | FR,
         "es" | "mx" | "ar" | "cl" | "co" | "pe" | "ve" | "ec" | "bo" | "py" | "uy" | "cr" | "pa" | "gt" | "hn" | "ni" | "sv" | "do"
@@ -265,6 +268,7 @@ const ABBR_EN: &[(&str, &str)] = &[
     ("avenue", "ave"),
     ("av", "ave"),
     ("boulevard", "blvd"),
+    ("bvd", "blvd"),
     ("drive", "dr"),
     ("doctor", "dr"),
     ("lane", "ln"),
@@ -290,8 +294,8 @@ pub const DIR_EN: &[(&str, &str)] = &[
     ("sw", "southwest"),
 ];
 
-/// US and Canadian street suffixes and their postal abbreviations (USPS Publication 28, appendix C1), other than
-/// those `ABBR_EN` folds. Address registers write either form, so both are looked up beside the literal word.
+/// US and Canadian street suffixes and their postal abbreviations (USPS Publication 28, appendix C1), and those of
+/// Australia and New Zealand (AS/NZS 4819: `Cct`, `Cl`, `Pde`, `Tce`), other than those `ABBR_EN` folds. Address registers write either form, so both are looked up beside the literal word.
 fn suffix_alts_en(w: &str) -> &'static [&'static str] {
     match w {
         "alley" => &["aly"],
@@ -310,7 +314,9 @@ fn suffix_alts_en(w: &str) -> &'static [&'static str] {
         "causeway" => &["cswy"],
         "center" => &["ctr"],
         "circle" => &["cir"],
+        "circuit" => &["cct"],
         "cliffs" => &["clfs"],
+        "close" => &["cl"],
         "corner" => &["cor"],
         "corners" => &["cors"],
         "course" => &["crse"],
@@ -320,6 +326,7 @@ fn suffix_alts_en(w: &str) -> &'static [&'static str] {
         "crossing" => &["xing"],
         "crossroad" => &["xrd"],
         "dale" => &["dl"],
+        "esplanade" => &["esp"],
         "estate" => &["est"],
         "estates" => &["ests"],
         "expressway" => &["expy"],
@@ -341,7 +348,7 @@ fn suffix_alts_en(w: &str) -> &'static [&'static str] {
         "gateway" => &["gtwy"],
         "glen" => &["gln"],
         "green" => &["grn"],
-        "grove" => &["grv"],
+        "grove" => &["grv", "gr"],
         "harbor" => &["hbr"],
         "haven" => &["hvn"],
         "heights" => &["hts"],
@@ -369,7 +376,8 @@ fn suffix_alts_en(w: &str) -> &'static [&'static str] {
         "neck" => &["nck"],
         "orchard" => &["orch"],
         "overpass" => &["opas"],
-        "parkway" => &["pkwy", "pky"],
+        "parade" => &["pde"],
+        "parkway" => &["pkwy", "pky", "pwy"],
         "pine" => &["pne"],
         "pines" => &["pnes"],
         "plain" => &["pln"],
@@ -393,7 +401,7 @@ fn suffix_alts_en(w: &str) -> &'static [&'static str] {
         "springs" => &["spgs"],
         "stream" => &["strm"],
         "summit" => &["smt"],
-        "terrace" => &["ter", "terr"],
+        "terrace" => &["ter", "terr", "tce"],
         "throughway" => &["trwy"],
         "trace" => &["trce"],
         "track" => &["trak"],
@@ -408,6 +416,8 @@ fn suffix_alts_en(w: &str) -> &'static [&'static str] {
         "village" => &["vlg"],
         "vista" => &["vis"],
         "wells" => &["wls"],
+        "promenade" => &["prom"],
+        "quay" => &["qy"],
         "aly" => &["alley"],
         "anx" => &["annex"],
         "byu" => &["bayou"],
@@ -525,6 +535,15 @@ fn suffix_alts_en(w: &str) -> &'static [&'static str] {
         "vlg" => &["village"],
         "vis" => &["vista"],
         "wls" => &["wells"],
+        "cct" => &["circuit"],
+        "cl" => &["close"],
+        "esp" => &["esplanade"],
+        "gr" => &["grove"],
+        "pde" => &["parade"],
+        "prom" => &["promenade"],
+        "pwy" => &["parkway"],
+        "qy" => &["quay"],
+        "tce" => &["terrace"],
         _ => &[],
     }
 }
@@ -1282,6 +1301,9 @@ pub struct Parsed {
     /// `text` as a potential English numbered street, leaving it ambiguous with `<housenumber> <street_type>`
     /// during live autocomplete (#80)
     pub ambiguous_leading_num: bool,
+    /// Australia, New Zealand: the house number of `nums` that was written with a unit, and the two as written ("4",
+    /// "40/4"), because many of these units have a point of their own on the map
+    pub unit: Option<(String, String)>,
 }
 
 const KANJI_DIGITS: &str = "〇一二三四五六七八九";
@@ -2385,7 +2407,25 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         continue;
                     }
                 }
-                PostcodeMode::Default | PostcodeMode::Pl | PostcodeMode::UnitSlash | PostcodeMode::Co => {}
+                PostcodeMode::Default | PostcodeMode::Pl | PostcodeMode::Co => {}
+                // Australian land without a house number yet has the number of its lot ("Lot 4 Marion Road")
+                PostcodeMode::UnitSlash => {
+                    let lot = next.map(|n| n.trim_matches(|c: char| !c.is_alphanumeric())).filter(|n| {
+                        let digits = n.bytes().take_while(u8::is_ascii_digit).count();
+                        (1..=5).contains(&digits) && n.len() <= digits + 2 && n.is_ascii()
+                    });
+                    // ("Lot 19, Castlemaine" and "Lot 21 Sydney" are places of that name: no street follows)
+                    let street_follows = tokens.len() > idx + 3 && !raw_next.is_some_and(|n| n.ends_with(','));
+                    if let Some(lot) =
+                        lot.filter(|_| street_follows && out.nums.is_empty() && !seg_has_text && t.eq_ignore_ascii_case("lot"))
+                    {
+                        out.nums.push((crate::build::norm_num(&format!("lot{lot}")), 0));
+                        skip_to = idx + 2;
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
                 PostcodeMode::Ar => {
                     if is_ar_postcode(t) {
                         out.nums.push((crate::build::norm_num(t), 0));
@@ -2636,6 +2676,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                             && !hb.is_empty()
                             && hb[0].is_ascii_digit()
                         {
+                            out.unit = Some((crate::build::norm_num(hnr), ntok.to_ascii_lowercase()));
                             hnr
                         } else {
                             ntok
@@ -3373,6 +3414,8 @@ const STATES_AU: &[(&str, &str)] = &[
     ("TAS", "Tasmania"),
     ("ACT", "Australian Capital Territory"),
     ("NT", "Northern Territory"),
+    // (Norfolk Island, Christmas Island, the Cocos Islands and Jervis Bay in the address register)
+    ("OT", "Other Territories"),
 ];
 const STATES_CA: &[(&str, &str)] = &[
     ("AB", "Alberta"),
@@ -4256,6 +4299,16 @@ mod tests {
         let p = parse_for("3/246 Swanston St, Melbourne, VIC 3000", PostcodeMode::UnitSlash);
         assert_eq!(p.nums, vec![("246".to_string(), 3), ("3000".to_string(), 4)]);
         assert_eq!(words(&p.text, EN), vec!["swanston", "st", "melbourne", "vic"]);
+        assert_eq!(p.unit, Some(("246".into(), "3/246".into())));
+        // the lot of land without a house number yet
+        let p = parse_for("Lot 4 Marion Road, North Plympton SA 5037", PostcodeMode::UnitSlash);
+        assert_eq!(p.nums, vec![("lot4".to_string(), 0), ("5037".to_string(), 4)]);
+        for place in ["Lot 19, Castlemaine, Victoria, Australia", "Lot 21 Sydney"] {
+            assert!(!parse_for(place, PostcodeMode::UnitSlash).nums.iter().any(|(n, _)| n.starts_with("lot")), "{place}");
+        }
+        let p = parse_for("Parking Lot 4, Perth", PostcodeMode::UnitSlash);
+        assert_eq!(p.nums, vec![("4".to_string(), 1)]);
+        assert!(directional_alts("cct", EN).contains(&"circuit") && directional_alts("terrace", EN).contains(&"tce"));
         // On non-AU/NZ shards, 3/246 remains untouched
         let p_de = parse_for("Hauptstraße 3/246, Wien", PostcodeMode::Default);
         assert_eq!(p_de.nums, vec![("3246".to_string(), 1)]);

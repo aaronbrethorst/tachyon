@@ -471,12 +471,14 @@ fetch_overture() {
   #   Stadfangaskra   HMS Iceland, guidelines on the reuse of public information (attribution)
   #   li/countrywide  swisstopo official directory of building addresses, open data terms (attribution)
   #   mx/countrywide  INEGI, terms of free use (https://www.inegi.org.mx/contenidos/inegi/doc/terminos_info.pdf, attribution)
+  #   au/countrywide  Geoscape G-NAF, Open G-NAF EULA (attribution; not for generating addresses to send mail to unless
+  #                   each is verified by another source)
   #   ca/countrywide  Statistics Canada National Address Register, Statistics Canada Open Licence (attribution)
   #   uy/*/regionwide IDE Uruguay, open data licence of Uruguay (attribution)
   #   br/*/statewide  IBGE CNEFE, CC0 according to Overture's list
   #   us/ms/*         Mississippi (MARIS), no restrictions on use
   #   us/mi/oakland, us/ca/los_angeles, us/ny/city_of_new_york  open data terms of the counties and of NYC
-  local open_datasets='(ee|li|rs|mx|ca)/countrywide|Stadfangaskrá|uy/[a-z]{2}/regionwide|br/[a-z]{2}/statewide'
+  local open_datasets='(ee|li|rs|mx|ca|au)/countrywide|Stadfangaskrá|uy/[a-z]{2}/regionwide|br/[a-z]{2}/statewide'
   open_datasets+='|us/ms/statewide-(west|east)|us/mi/oakland|us/ca/los_angeles|us/ny/city_of_new_york'
   echo "Exporting Overture Maps Addresses ($release, excluding proprietary licenses) for $ccs to per-country $OUT/<cc>.ndjson.zst..."
   duckdb -c "

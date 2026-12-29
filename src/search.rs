@@ -1694,6 +1694,7 @@ fn run(
         }
     }
     let has_filter = flt.is_some();
+    let unit = parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc)).unit.clone();
     let allow_houses = flt.is_none_or(Filter::allows_house_number);
     let has_tag_filter = flt.is_some_and(|f| !f.include.is_empty() || !f.exclude.is_empty());
     let allow_atype = match flt.filter(|f| !f.layers.is_empty()) {
@@ -3191,6 +3192,17 @@ fn run(
                             !is_block
                         });
                     }
+                }
+                // the unit's own point, where the map has one ("40/4" beside "4")
+                if let Some((_, whole)) = unit.as_ref().filter(|(house, _)| house == q) {
+                    s.nums(&e, |i, h| {
+                        let same = h.n != u32::MAX && h.text().chars().filter(|c| *c != ' ').flat_map(char::to_lowercase).eq(whole.chars());
+                        if same {
+                            found = Some((i, 1.2, h.x, h.y));
+                            places.clear();
+                        }
+                        !same
+                    });
                 }
                 if let Some((mut i, bonus, mut x, mut y)) = found {
                     // of several places the one nearest to the centre of the map

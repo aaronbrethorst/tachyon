@@ -195,7 +195,12 @@ jobs:
             done
             OV_REQ=""
             for reg in $OVERTURE_COUNTRIES; do
-              if want_country "$reg"; then
+              # (New Caledonia and French Polynesia are in the French shard)
+              case "$reg" in
+                nc | pf) shard_cc=fr ;;
+                *) shard_cc="$reg" ;;
+              esac
+              if want_country "$shard_cc"; then
                 OV_REQ="${OV_REQ:+${OV_REQ},}${reg}"
               fi
             done
@@ -319,7 +324,7 @@ jobs:
           - Luxembourg (lu.idx) additionally incorporates: BD-Adresses (CACLR), ACT Luxembourg (https://data.public.lu), CC0.
           - Slovakia (sk.idx) additionally incorporates: Register adries, Ministerstvo vnutra SR (https://data.slovensko.sk/datasety/b27f57f1-7e76-45e0-8968-631f9176b2e9), CC0.
           - Overture Maps Addresses (au, br, ca, cl, co, de, dk, ee, es, fi, hk, is, it, jp, li, lt, lv, mx, nc, nl, no, nz, pf, pl, pt, rs, sg, si, tw, us, uy) additionally incorporate permissive open-licensed national and subnational registers via Overture Maps Foundation (https://overturemaps.org, full per-source attribution and licenses at https://docs.overturemaps.org/attribution/), including:
-            * AU: G-NAF (c) Geoscape Australia (Open G-NAF EULA via OpenAddresses)
+            * AU: G-NAF (c) Geoscape Australia licensed by the Commonwealth of Australia under the Open Geo-coded National Address File (G-NAF) End User Licence Agreement (https://data.gov.au); not for generating addresses to send mail to unless each is verified by another source. Changed: capitals, state names, merged with OpenStreetMap
             * BR: IBGE CNEFE (CC0 via AddressForAll)
             * CA: Statistics Canada National Address Register (Statistics Canada Open Licence) and provincial open registers
             * DE: German state surveying agencies (DL-DE-BY-2.0 / DL-DE-Zero-2.0 / CC BY 4.0)

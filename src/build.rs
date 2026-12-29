@@ -1369,6 +1369,10 @@ impl Builder {
         let in_state;
         let town = if ci.is_empty() {
             state
+        } else if pc.is_empty() && !di.is_empty() && a.cc.eq_ignore_ascii_case("nz") {
+            // (Auckland has a Kitchener Street in several of its suburbs, and the register gives no postcode)
+            in_state = format!("{ci}\u{1f}{di}");
+            in_state.as_str()
         } else if pc.is_empty() && !state.is_empty() {
             in_state = format!("{ci}\u{1f}{state}");
             in_state.as_str()
@@ -1703,10 +1707,42 @@ impl Builder {
         best.1
     }
 
+    /// Australia's register names only the suburb of a street, the map its town as well ("Doyle Street, Morley" is in
+    /// Perth). What most objects of the map with the same suburb and postcode name as their town is the street's town too.
+    fn name_towns_of_suburbs(&mut self, houses: &[House]) {
+        let empty = self.n.strs.id("");
+        // (suburb or town, postcode) -> (town, suburb) -> objects
+        let mut named: HashMap<(u32, u32), HashMap<(u32, u32), u32>> = HashMap::new();
+        let objects = self.m.drafts.iter().filter(|d| !d.register).map(|d| (d.adm, d.postcode));
+        for (adm, postcode) in objects.chain(houses.iter().map(|h| (h.adm, h.postcode))) {
+            let [city, part, ..] = self.n.adms[adm as usize];
+            if city != empty && postcode != empty {
+                let name = if part != empty { part } else { city };
+                *named.entry((name, postcode)).or_default().entry((city, part)).or_default() += 1;
+            }
+        }
+        for i in 0..self.m.drafts.len() {
+            let d = &self.m.drafts[i];
+            let mut k = self.n.adms[d.adm as usize];
+            if !d.register || k[1] != empty {
+                continue;
+            }
+            let Some(towns) = named.get(&(k[0], d.postcode)) else { continue };
+            let most = towns.iter().map(|(&(city, part), &n)| (n, self.n.strs.get(city), city, part)).max();
+            if let Some((_, _, city, part)) = most.filter(|m| m.3 != empty) {
+                (k[0], k[1]) = (city, part);
+                self.m.drafts[i].adm = self.n.adm_of(k);
+            }
+        }
+    }
+
     fn attach_houses(&mut self) {
         let houses = std::mem::take(&mut self.m.houses);
         let class = self.n.class("highway", "residential");
         let empty = self.n.strs.id("");
+        if self.cc == "au" {
+            self.name_towns_of_suburbs(&houses);
+        }
         // pieces of a street for the houses of one part of the town (suburb or district) that the street's own
         // entry does not name: "Fischerweg 5a, Nofels" where the street is known as "Fischerweg, Feldkirch"
         let mut part_at: HashMap<(u32, u32, u32), u32> = HashMap::new();
