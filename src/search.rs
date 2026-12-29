@@ -2878,7 +2878,10 @@ fn run(
         // swapped street and city across the comma: never treat it as a full match (which would short-circuit typo
         // lookup for the real street), penalize it, and never hand out its house numbers.
         // The same with the town first: "Roma, Via San Fili 31" is not the "Via Roma" of San Fili.
+        // Not "Carrera 9 # 9-14, Mocoa": the number is the street's name, and only another name of it says "Mocoa".
+        let numbered_street = num_named != 0 && covered & all_words == all_words && name_mask & after_comma_mask & !alt_mask == 0;
         let swapped_street = e.kind == 1
+            && !numbered_street
             && ((pre_has_street && (name_mask & before_comma_mask & !kind_mask) == 0 && (name_mask & after_comma_mask) != 0)
                 || (place_first && (name_mask & after_comma_mask & !kind_mask) == 0 && (name_mask & before_comma_mask) != 0));
         full |= (unmatched == 0 && kind_swaps == 0 && !only_street_kind && !swapped_street) || pc_ent_match;

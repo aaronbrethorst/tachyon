@@ -1495,8 +1495,25 @@ fn argentine_streets_get_the_province_and_chilean_zeros_count() {
     b.add(&house("cl", "Rio Maullin", "0355", "Linares", "Linares", "Maule", -71.61));
     b.add(&house("cl", "Rio Maullin", "0673", "Linares", "Linares", "Maule", -71.62));
     b.finish(&dir.join("cl.idx"), "test").unwrap();
+    // the road to Mocoa has the town in another of its names, and is still "Carrera 9" there
+    let mut b = Builder::new("co", text::country_langs("co"));
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "trunk".into(),
+        names: vec!["Carrera 9".into(), "Pasto - Mocoa".into()],
+        city: "Mocoa".into(),
+        state: "Putumayo".into(),
+        cc: "co".into(),
+        lon: -76.64,
+        lat: 1.15,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place { lat: 1.15, ..house("co", "Carrera 9", "9 14", "Mocoa", "", "Putumayo", -76.64) });
+    b.finish(&dir.join("co.idx"), "test").unwrap();
     let w = World::open(&dir).unwrap();
     for (query, number, state) in [
+        ("Carrera 9 # 9-14, Mocoa, Putumayo", "9 14", "Putumayo"),
         ("Cabo Domingo 748, Río Grande, Tierra del Fuego", "748", "Tierra del Fuego"),
         ("Rio Maullin 355, Linares, Maule", "355", "Maule"),
         ("Rio Maullin 0355, Linares, Maule", "0355", "Maule"),

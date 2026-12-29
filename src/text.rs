@@ -2632,7 +2632,11 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 // "610 25 1/2 Road, Grand Junction", "3479 10 1/2 Sur, Talca": the half belongs to the street
                 let halved = next.is_some_and(|n| matches!(n, "1/2" | "1/4" | "3/4"))
                     && tokens.get(idx + 2).is_some_and(|n| n.starts_with(char::is_alphabetic));
-                if halved && last_hn_idx.is_some_and(|i| i + 1 == idx) && t.len() <= 3 && t.bytes().all(|b| b.is_ascii_digit()) {
+                // (and in "20 1/2 Sur 88, Talca", where the number follows)
+                let chilean =
+                    tokens.get(idx + 2).is_some_and(|n| ["sur", "norte", "oriente", "poniente"].iter().any(|d| n.eq_ignore_ascii_case(d)));
+                if halved && (chilean || last_hn_idx.is_some_and(|i| i + 1 == idx)) && t.len() <= 3 && t.bytes().all(|b| b.is_ascii_digit())
+                {
                     out.text.push_str(t);
                     out.text.push(' ');
                     out.text.push_str(next.unwrap_or_default());
@@ -4449,6 +4453,7 @@ mod tests {
         assert_eq!(nums("Avenida Aztecas Mz 60 Lote 21 BIS, Coyoacán", "mx")[0], "mz60lote21bis");
         // Chile and Colorado have streets between two numbers
         assert_eq!(nums("3479 10 1/2 Sur, Talca", "cl"), ["3479"]);
+        assert_eq!(nums("20 1/2 SUR 88, TALCA, MAULE", "cl"), ["88"]);
         assert_eq!(nums("610 25 1/2 Rd, Grand Junction, CO", "us"), ["610"]);
         // Peru: a block, the house in it and its letter
         assert_eq!(nums("Los Siete Ensayos D-46B, 08002 San Sebastián", "pe")[0], "d46b");
