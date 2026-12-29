@@ -1730,7 +1730,8 @@ pub fn is_text_house_number(q: &str) -> bool {
         .any(|l| q.strip_prefix(l).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit())));
     // ("MZ: RR-1")
     let lettered_block = q.strip_prefix("mz").is_some_and(|d| d.len() <= 4 && d.ends_with(|c: char| c.is_ascii_digit()));
-    labelled || lettered_block || is_lettered_num(q) || is_no_number(q) || is_grid_num(q)
+    let block_lot = q.starts_with("mz") && q.contains("lote");
+    labelled || lettered_block || block_lot || is_lettered_num(q) || is_block_house(q) || is_no_number(q) || is_grid_num(q)
 }
 
 /// An Argentine postcode since 1998: the letter of the province, the old four digits and often three letters for the block.
@@ -1745,8 +1746,19 @@ fn is_ar_postcode(t: &str) -> bool {
 /// A house number that begins with a letter ("N36-04", "Oe5-551", "F-12", "C41"), normalised.
 fn andean_num(t: &str) -> Option<String> {
     let norm = crate::build::norm_num(t);
-    let plain = t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    (plain && (is_lettered_num(&norm) || is_grid_num(&norm))).then_some(norm)
+    let plain = t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '\'' | 'ñ' | 'Ñ'));
+    (plain && (is_lettered_num(&norm) || is_grid_num(&norm) || (t.contains('-') && is_block_house(&norm)))).then_some(norm)
+}
+
+/// A Peruvian block and the house in it, with a letter behind or with the block Ñ ("C-1B", "H-10A", "Ñ-13"), normalised.
+fn is_block_house(q: &str) -> bool {
+    let Some(rest) = q.strip_prefix(|c: char| c.is_ascii_alphabetic() || c == 'ñ') else { return false };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let letter = &rest[digits..];
+    (1..=3).contains(&digits)
+        && letter.len() <= 1
+        && letter.bytes().all(|b| b.is_ascii_alphabetic())
+        && (letter.len() == 1 || q.starts_with('ñ'))
 }
 
 /// What stands in for a house number between Venezuela and Bolivia: a block, a lot, a building, a floor, a kilometre.
@@ -1834,22 +1846,82 @@ fn is_grid_num(q: &str) -> bool {
     part(&b[first..]).is_some_and(|second| first + second == b.len() && b.len() <= 12)
 }
 
+/// The start of every "SN,L42" of a Mexican query: a house without a number and what tells it from the next one.
+fn sn_with_more(q: &str) -> impl Iterator<Item = usize> + '_ {
+    let b = q.as_bytes();
+    (1..b.len().saturating_sub(3)).filter(move |&i| {
+        b[i - 1] == b' ' && b[i].eq_ignore_ascii_case(&b's') && b[i + 1].eq_ignore_ascii_case(&b'n') && b[i + 2] == b',' && b[i + 3] > b' '
+    })
+}
+fn has_sn_with_more(q: &str) -> bool {
+    sn_with_more(q).next().is_some()
+}
+/// "SN,L42" as one word, "SN-L42".
+fn join_sn(q: &str) -> String {
+    let at: Vec<usize> = sn_with_more(q).map(|i| i + 2).collect();
+    q.char_indices().map(|(i, c)| if at.contains(&i) { '-' } else { c }).collect()
+}
+/// Whether a number of a Mexican query is a house without a number that something else names ("snl42").
+pub fn is_mx_sn(q: &str) -> bool {
+    q.len() > 2 && q.starts_with("sn")
+}
+
 /// A Mexican block and lot in place of a house number, from the first of `tokens` on ("MZ 114 LOTE 36", "Mza. 5A Lt. 16",
-/// "LOTE 4"), as the shard stores it, and how many tokens it takes.
+/// "MZ29 LOTE 14 B", "LOTE 4"), in the form of `mx_lot_key`, and how many tokens it takes.
 fn mx_block_lot(tokens: &[&str]) -> Option<(String, usize)> {
+    let word = |i: usize| tokens.get(i).map(|t| crate::build::norm_num(t));
+    let is_value = |v: &str| v.len() <= 5 && (v.starts_with(|c: char| c.is_ascii_digit()) || v.len() == 1);
+    // (a letter with a full stop is one of a name: "Lote 5 Gustavo A. Madero")
+    let letter = |i: usize| tokens.get(i).is_some_and(|t| t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic());
     let mut out = String::new();
     let mut at = 0;
-    for (label, forms) in [("mz", &["mz", "mza", "manzana"][..]), ("lote", &["lote", "lt", "lte"][..])] {
-        let word = |i: usize| tokens.get(i).map(|t| crate::build::norm_num(t));
-        let is_value = |v: &str| v.len() <= 5 && (v.starts_with(|c: char| c.is_ascii_digit()) || v.len() == 1);
-        if let Some(value) = word(at).filter(|w| forms.contains(&w.as_str())).and_then(|_| word(at + 1)).filter(|v| is_value(v)) {
+    let (mz, lote) = (("mz", &["manzana", "mza", "mz"][..]), ("lote", &["lote", "lte", "lt"][..]));
+    // (some towns write the lot first, "LOTE 17 MZA 2")
+    for (label, forms) in [mz, lote, mz] {
+        if at > 0 && label == "mz" && out.starts_with("mz") {
+            break;
+        }
+        let Some(w) = word(at) else { break };
+        let glued = |f: &&&str| w.strip_prefix(**f).is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()) && is_value(v));
+        if forms.contains(&w.as_str()) {
+            let Some(value) = word(at + 1).filter(|v| is_value(v)) else { continue };
             out.push_str(label);
             out.push_str(&value);
             at += 2;
+        } else if let Some(f) = forms.iter().find(glued) {
+            out.push_str(label);
+            out.push_str(&w[f.len()..]);
+            at += 1;
+        } else {
+            continue;
+        }
+        let suffix = word(at).filter(|w| match label {
+            "lote" => w == "bis" || (letter(at) && !matches!(w.as_str(), "e" | "o" | "y")),
+            _ => letter(at) && word(at + 1).is_some_and(|l| l.starts_with('l')),
+        });
+        if let Some(suffix) = suffix {
+            out.push_str(&suffix);
+            at += 1;
         }
     }
-    // (a block alone is no address, and a block that a letter names has no number to begin with)
-    (out.contains("lote") && is_text_house_number(&out)).then_some((out, at))
+    // (a block alone is no address, and "Cerrada Lote 4 54" is the house 54 of a street called "Lote 4")
+    let named = !out.contains("mz") && at + 1 == tokens.len() && word(at).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    (out.contains("lote") && !named).then_some((out, at))
+}
+
+/// A Mexican block and lot as the register writes it ("MZA 2 LOTE 6", "MANZANA 5 LT 3"), in one form ("mz2lote6").
+pub fn mx_lot_key(number: &str) -> String {
+    let digit = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    let mut key = crate::build::norm_num(number);
+    if let Some(rest) = key.strip_prefix("manzana").or_else(|| key.strip_prefix("mza").filter(|r| digit(r))) {
+        key = format!("mz{rest}");
+    }
+    for (short, label) in [("lte", "lote"), ("lt", "lote"), ("manzana", "mz"), ("mza", "mz")] {
+        if let Some(i) = key.find(short).filter(|i| digit(&key[i + short.len()..])) {
+            key.replace_range(i..i + short.len(), label);
+        }
+    }
+    key
 }
 
 /// A Colombian house number after its `#` ("# 15-90", "#9 BIS-71", "# 27 CA 14"), normalised, with
@@ -2235,6 +2307,13 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         &owned
     };
     let q = strip_leading_district_prefix(q);
+    let joined;
+    let q = if mode == PostcodeMode::Mx && has_sn_with_more(q) {
+        joined = join_sn(q);
+        joined.as_str()
+    } else {
+        q
+    };
     let mut out = Parsed::default();
     let mut num_at = None;
     let mut n_nums = 0;
@@ -2399,6 +2478,22 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     }
                 }
                 PostcodeMode::Mx => {
+                    // ("24 BIS", "530 (C)")
+                    // but not of the street's own number: "Avenida 65 BIS (Norte)", "Calle 20 BIS Norte"
+                    let street_number = idx > 1 && MX_NUMBERED.contains(&fold(tokens[idx - 2].trim_end_matches('.')).as_str());
+                    let follows = !street_number && last_hn_idx.is_some_and(|i| i + 1 == idx);
+                    let suffix = t.eq_ignore_ascii_case("bis")
+                        || (raw.starts_with('(') && raw.ends_with(')') && t.len() <= 2 && t.bytes().all(|b| b.is_ascii_alphabetic()));
+                    if let Some((num, _)) = out.nums.last_mut().filter(|_| follows && suffix) {
+                        num.push_str(&crate::build::norm_num(t));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                    if seg_has_text && raw.len() > 3 && raw.is_char_boundary(3) && raw[..3].eq_ignore_ascii_case("sn-") {
+                        out.nums.push((crate::build::norm_num(raw), 0));
+                        continue;
+                    }
                     if let Some((lot, n)) = mx_block_lot(&tokens[idx..]).filter(|_| seg_has_text) {
                         out.nums.push((lot, 0));
                         skip_to = idx + n;
@@ -2427,6 +2522,23 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     }
                 }
                 PostcodeMode::Ar => {
+                    // ("1308 (O) Avenida Córdoba" in San Juan: the side of the town is a part of the number)
+                    let side = last_hn_idx.is_some_and(|i| i + 1 == idx) && t.len() == 1 && raw.starts_with('(') && raw.ends_with(')');
+                    if let Some((num, _)) = out.nums.last_mut().filter(|_| side) {
+                        num.push_str(&crate::build::norm_num(t));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                    // ("Comuna 7" is a district of Buenos Aires, not a house)
+                    let district = idx > 0 && tokens[idx - 1].eq_ignore_ascii_case("comuna") && t.bytes().all(|b| b.is_ascii_digit());
+                    if district && out.comma_at.is_some() {
+                        out.text.push_str(t);
+                        out.text.push(' ');
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
                     if is_ar_postcode(t) {
                         out.nums.push((crate::build::norm_num(t), 0));
                         attach_letter = false;
@@ -2624,6 +2736,24 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     out.text.push_str(ntok);
                     out.text.push(' ');
                     seg_has_text = true;
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+                // "610 25 1/2 Road, Grand Junction", "3479 10 1/2 Sur, Talca": the half belongs to the street
+                let halved = next.is_some_and(|n| matches!(n, "1/2" | "1/4" | "3/4"))
+                    && tokens.get(idx + 2).is_some_and(|n| n.starts_with(char::is_alphabetic));
+                // (and in "20 1/2 Sur 88, Talca", where the number follows)
+                let chilean =
+                    tokens.get(idx + 2).is_some_and(|n| ["sur", "norte", "oriente", "poniente"].iter().any(|d| n.eq_ignore_ascii_case(d)));
+                if halved && (chilean || last_hn_idx.is_some_and(|i| i + 1 == idx)) && t.len() <= 3 && t.bytes().all(|b| b.is_ascii_digit())
+                {
+                    out.text.push_str(t);
+                    out.text.push(' ');
+                    out.text.push_str(next.unwrap_or_default());
+                    out.text.push(' ');
+                    seg_has_text = true;
+                    skip_next = true;
                     attach_letter = false;
                     attach_block = false;
                     continue;
@@ -2998,6 +3128,9 @@ const STREET_KIND_NL: &[&str] = &["straat", "laan", "weg", "plein", "gracht", "k
 const STREET_KIND_EN: &[&str] =
     &["st", "rd", "ave", "blvd", "dr", "ln", "ct", "sq", "pl", "way", "terrace", "crescent", "close", "parkway", "pkwy", "hwy"];
 const STREET_KIND_FR: &[&str] = &["rue", "av", "bd", "pl", "allee", "chemin", "impasse", "quai", "cours", "route", "passage", "faubourg"];
+/// Mexican streets that have a number for a name ("Avenida 65 BIS", "Privada 5").
+const MX_NUMBERED: &[&str] =
+    &["avenida", "av", "calle", "c", "andador", "and", "privada", "priv", "cerrada", "cda", "retorno", "circuito", "calzada"];
 const STREET_KIND_ES: &[&str] = &["calle", "av", "plaza", "paseo", "pasaje", "camino", "carrera", "ronda"];
 const STREET_KIND_IT: &[&str] = &["via", "viale", "pza", "corso", "largo", "vicolo", "strada"];
 const STREET_KIND_PT: &[&str] = &["r", "av", "praca", "travessa", "estrada", "alameda"];
@@ -3636,6 +3769,10 @@ pub fn state_abbr_matches(cc: &str, abbr: &str, state_name: &str) -> bool {
     let Some(targets) = state_abbr_names(cc, abbr) else {
         return false;
     };
+    // ("New Brunswick;Nouveau-Brunswick")
+    if state_name.contains(';') {
+        return state_name.split(';').any(|name| state_abbr_matches(cc, abbr, name.trim()));
+    }
     if state_name.is_ascii() && !state_name.contains('-') {
         targets.iter().any(|&t| state_name.eq_ignore_ascii_case(t))
     } else {
@@ -4437,6 +4574,34 @@ mod tests {
         // Argentina: the province's letter belongs to the postcode
         assert_eq!(nums("Cabo Domingo 748, V9420 Río Grande", "ar"), ["748", "v9420"]);
         assert_eq!(nums("Cosquín 982, C1408AAZ Buenos Aires", "ar"), ["982", "c1408aaz"]);
+        // San Juan adds the side of the town, and "Comuna 7" is a district of Buenos Aires
+        assert_eq!(nums("Avenida Córdoba 1308 (O), J5402AFN San Juan", "ar"), ["1308o", "j5402afn"]);
+        assert_eq!(nums("José Martí 946, Comuna 7, Ciudad Autónoma de Buenos Aires", "ar"), ["946"]);
+        // Mexico: a suffix after the number or the lot
+        assert_eq!(nums("Calle Felipe Villanueva 24 BIS, 06220 Cuauhtémoc", "mx")[0], "24bis");
+        assert_eq!(nums("Avenida Aztecas Mz 60 Lote 21 BIS, Coyoacán", "mx")[0], "mz60lote21bis");
+        assert_eq!(nums("557 AVENIDA 65 BIS (NORTE), 77622 Cozumel", "mx"), ["557", "65", "77622"]);
+        assert_eq!(nums("AV. 65 BIS 24 BIS, 77622 Cozumel", "mx"), ["65", "24bis", "77622"]);
+        assert_eq!(nums("CALLE HISPANA MZA 2 LOTE 6, Ecatepec de Morelos", "mx")[0], "mz2lote6");
+        assert_eq!(nums("CALLE DURAZNO MZ29 LOTE 14, Álvaro Obregón", "mx")[0], "mz29lote14");
+        assert_eq!(nums("calle san francisco de asis mz 89 lote 2 a gustavo a. madero 07188", "mx")[0], "mz89lote2a");
+        assert_eq!(nums("Avenida Lázaro Cárdenas MZ 99 C LOTE 24, Iztapalapa", "mx")[0], "mz99clote24");
+        assert_eq!(nums("calle cobalto mz k lote 4 iztapalapa 09858", "mx")[0], "mzklote4");
+        assert_eq!(nums("C. LAUREL LOTE 17 MZA 2, 56335 Chimalhuacán", "mx")[0], "lote17mz2");
+        assert_eq!(nums("CERRADA LOTE 4 54, 54933 Tultitlán", "mx"), ["4", "54", "54933"]);
+        assert_eq!(nums("CALLE NINGUNO LOTE 5 Y 6, Xochimilco", "mx")[0], "lote5");
+        assert_eq!(nums("CALLE PASEO DE LA ROSA SN,L42, Tlalpan", "mx"), ["snl42"]);
+        assert_eq!(
+            ["MZA 2 LOTE 6", "MANZANA 5 LT 3", "MZ A LOTE 5", "LOTE 17 MZA 2"].map(mx_lot_key),
+            ["mz2lote6", "mz5lote3", "mzalote5", "lote17mz2"]
+        );
+        // Chile and Colorado have streets between two numbers
+        assert_eq!(nums("3479 10 1/2 Sur, Talca", "cl"), ["3479"]);
+        assert_eq!(nums("20 1/2 SUR 88, TALCA, MAULE", "cl"), ["88"]);
+        assert_eq!(nums("610 25 1/2 Rd, Grand Junction, CO", "us"), ["610"]);
+        // Peru: a block, the house in it and its letter
+        assert_eq!(nums("Los Siete Ensayos D-46B, 08002 San Sebastián", "pe")[0], "d46b");
+        assert_eq!(nums("Calca Ñ-15, Wanchaq", "pe")[0], "ñ15");
         // Quito counts from its axes, with or without a space
         assert_eq!(nums("Eduardo Salazar Gomez N36-04, 170504 Quito", "ec")[0], crate::build::norm_num("N36-04"));
         assert_eq!(nums("Mallorca N 24-275, 170408 Quito", "ec")[0], crate::build::norm_num("N24-275"));

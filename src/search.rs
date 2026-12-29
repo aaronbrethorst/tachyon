@@ -2438,6 +2438,8 @@ fn run(
             dup_mask |= 1 << i;
         }
     }
+    let letter_mask =
+        (0..nt.min(32)).filter(|&i| words[i].len() == 1 && words[i].as_bytes()[0].is_ascii_alphabetic()).fold(0u32, |m, i| m | 1 << i);
     let query_mask = if nt >= 32 { u32::MAX } else { (1u32 << nt) - 1 };
     // When a comma separates `<street>, <city>` and a street-kind token or German/Dutch street suffix appears
     // strictly before the comma, a candidate street matching only post-comma words in its display name has
@@ -2879,7 +2881,10 @@ fn run(
         // swapped street and city across the comma: never treat it as a full match (which would short-circuit typo
         // lookup for the real street), penalize it, and never hand out its house numbers.
         // The same with the town first: "Roma, Via San Fili 31" is not the "Via Roma" of San Fili.
+        // Not "Carrera 9 # 9-14, Mocoa": the number is the street's name, and only another name of it says "Mocoa".
+        let numbered_street = num_named != 0 && covered & all_words == all_words && name_mask & after_comma_mask & !alt_mask == 0;
         let swapped_street = e.kind == 1
+            && !numbered_street
             && ((pre_has_street && (name_mask & before_comma_mask & !kind_mask) == 0 && (name_mask & after_comma_mask) != 0)
                 || (place_first && (name_mask & after_comma_mask & !kind_mask) == 0 && (name_mask & before_comma_mask) != 0));
         full |= (unmatched == 0 && kind_swaps == 0 && !only_street_kind && !swapped_street) || pc_ent_match;
@@ -2985,6 +2990,8 @@ fn run(
         // ---- house numbers and postcodes
         let mut num = NONE;
         let mut house_k = usize::MAX;
+        // the query's number that the house took as the second word of its own ("825 303")
+        let mut unit_k: Option<usize> = None;
         let mut exact_house = false;
         // other places with the number that was found (two buildings, or two villages of one municipality)
         let mut places: Vec<(u32, i32, i32)> = Vec::new();
@@ -3044,12 +3051,20 @@ fn run(
             || (!only_street_kind
                 && !swapped_street
                 && ((unmatched_non_kind == 0 && partial.is_none()) || (cov >= 0.99 && (exact_name_mask & !kind_mask) != 0)));
+        // "Norte 50 3820, Gustavo A. Madero" is not in the "Norte 50-A": the town has the letter
+        if s.meta.cc == "mx" && e.kind == 1 && exact_name_mask & adm_near_exact & letter_mask & !dup_mask != 0 {
+            score -= 0.3;
+        }
+        // ("5 Reid Street, RI" is in Rhode Island, not in a "Riverside")
+        if state_abbr_mask & adm_all_exact != 0 {
+            score += 0.2;
+        }
         for (k, (q, digits)) in nums.iter().enumerate() {
             let digits = *digits;
             // `interpolate` is an explicit opt-in that the query is complete: a trailing house number ("Wien,
             // Musterstraße 47") is then not one still being typed, or it could never be interpolated.
             let typing = !last_text && !p.interpolate && k == nums.len() - 1;
-            if digits == 0 && !text::is_text_house_number(q) {
+            if digits == 0 && !text::is_text_house_number(q) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
                 // Country-shaped postcode (`text::parse_for` gives it no leading digits). A house number is never
                 // read from it; entries without a postcode neither gain nor lose.
                 let tail = postcode_tail(q);
@@ -3083,6 +3098,9 @@ fn run(
             }
             if k < 32 && num_named & (1 << k) != 0 {
                 score += 0.5;
+                continue;
+            }
+            if unit_k == Some(k) {
                 continue;
             }
             if allow_street_house && num == NONE && interp == 0 && e.nnum > 0 {
@@ -3181,6 +3199,29 @@ fn run(
                         true
                     });
                 }
+                // A Mexican block and lot, however the register writes it
+                if s.meta.cc == "mx" && digits == 0 && found.is_none() && q.contains("lote") {
+                    s.nums(&e, |i, h| {
+                        if h.n == u32::MAX && text::mx_lot_key(h.rest) == *q {
+                            found = Some((i, 1.2, h.x, h.y));
+                            return false;
+                        }
+                        true
+                    });
+                }
+                // Chile's numbers with a zero in front are text too, and "0355" is not the 355 found above. Without the zero they are found if there is no such house.
+                if s.meta.cc == "cl" && digits > 0 && (q.starts_with('0') || found.is_none_or(|f| f.1 < 1.2)) {
+                    s.nums(&e, |i, h| {
+                        if h.n == u32::MAX && eq_norm_num(h.rest, q) {
+                            found = Some((i, 1.2, h.x, h.y));
+                            return false;
+                        }
+                        if h.n == u32::MAX && found.is_none() && eq_norm_num(h.rest.trim_start_matches('0'), q) {
+                            found = Some((i, 0.8, h.x, h.y));
+                        }
+                        true
+                    });
+                }
                 // A Bulgarian block, however the map writes it, else the plain number
                 if s.meta.cc == "bg" && digits == 0 && found.is_none() {
                     if let Some(block) = bg_block(q) {
@@ -3203,6 +3244,20 @@ fn run(
                         }
                         !same
                     });
+                }
+                // "825 303 West Jefferson Street", "3S 544 Elizabeth Avenue": in some American registers the number is of two words
+                if s.meta.cc == "us" && digits > 0 {
+                    if let Some((second, _)) = nums.get(k + 1).filter(|n| n.1 > 0 && n.1 <= 4) {
+                        let both = format!("{rest}{second}");
+                        s.nums(&e, |i, h| {
+                            if h.n == lead && eq_norm_num(h.rest, &both) {
+                                found = Some((i, 1.2, h.x, h.y));
+                                unit_k = Some(k + 1);
+                                return false;
+                            }
+                            h.n <= lead
+                        });
+                    }
                 }
                 if let Some((mut i, bonus, mut x, mut y)) = found {
                     // of several places the one nearest to the centre of the map
@@ -3785,7 +3840,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     for (k, (q, digits)) in nums.iter().enumerate() {
         let digits = *digits;
         let typing = !last_text && !p.interpolate && k + 1 == nums.len();
-        if digits == 0 && !text::is_text_house_number(q) {
+        if digits == 0 && !text::is_text_house_number(q) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
             if !postcode.is_empty() {
                 let tail = postcode_tail(q);
                 if postcode == q.as_str() {
