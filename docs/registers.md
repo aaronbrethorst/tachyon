@@ -73,11 +73,18 @@ Overture labels some openly published registers `LicenseRef-Proprietary`. The ex
 | `uy/*/regionwide` | IDE Uruguay | [open data licence](https://catalogodatos.gub.uy/dataset/ide-direcciones-geograficas-del-uruguay), attribution |
 | `br/*/statewide` | IBGE, CNEFE | CC0 according to [Overture's list](https://docs.overturemaps.org/attribution/) |
 | `us/ms/statewide-west`, `us/ms/statewide-east` | MARIS, Mississippi | [no restrictions](https://maris.mississippi.edu/HTML/DATA/data_Cadastral/DataDisclaimer_2026.pdf) |
+| `us/ms/<county>` (21 counties) | MARIS and DeSoto County, Mississippi | no restrictions, as above |
+| `us/mn/statewide` | MnGeo, Minnesota | [any purpose, may be passed on](https://mn.gov/mngeo/gis-data-and-maps/disclaimer.jsp) |
+| `us/or/statewide` | Oregon GEOHub | [no release agreement required](https://geohub.oregon.gov/pages/terms-of-use) |
+| `us/ma/statewide` | MassGIS, Massachusetts | public domain according to OpenAddresses and [Overture's list](https://docs.overturemaps.org/attribution/) |
+| `us/co/statewide` | Governor's Office of Information Technology, Colorado | public domain according to OpenAddresses, "public data" in [Overture's list](https://docs.overturemaps.org/attribution/) |
+| `us/fl/palm_beach`, `us/fl/orange` | Palm Beach and Orange County, Florida | public domain by judicial decision, like the other counties of Florida |
+| `ca/yt/province` | Government of Yukon | [Open Government Licence - Yukon](https://open.yukon.ca/open-government-licence-yukon), attribution |
 | `us/ca/los_angeles` | Los Angeles County | [terms of use](https://egis-lacounty.hub.arcgis.com/pages/terms-of-use) |
 | `us/ny/city_of_new_york` | NYC Open Data | [no restrictions](https://www.nyc.gov/opendata/get-started/FAQs) |
 | `us/mi/oakland` | Oakland County, Michigan | open data terms on the dataset's page |
 
-Massachusetts, Minnesota, Oregon and Colorado (`us/ma`, `us/mn`, `us/or`, `us/co`) carry the same label and stay out: their publishers' pages do not clearly allow passing the data on.
+Kent, Allegan and Muskegon County in Michigan (revocable terms) and Clay, Madison, Rankin and Simpson County in Mississippi (no terms found) stay out.
 
 A country whose records are all filtered out gets no file, and the script prints a warning for it.
 

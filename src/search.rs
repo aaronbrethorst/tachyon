@@ -2984,6 +2984,8 @@ fn run(
         // ---- house numbers and postcodes
         let mut num = NONE;
         let mut house_k = usize::MAX;
+        // the query's number that the house took as the second word of its own ("825 303")
+        let mut unit_k: Option<usize> = None;
         let mut exact_house = false;
         // other places with the number that was found (two buildings, or two villages of one municipality)
         let mut places: Vec<(u32, i32, i32)> = Vec::new();
@@ -3043,6 +3045,10 @@ fn run(
             || (!only_street_kind
                 && !swapped_street
                 && ((unmatched_non_kind == 0 && partial.is_none()) || (cov >= 0.99 && (exact_name_mask & !kind_mask) != 0)));
+        // ("5 Reid Street, RI" is in Rhode Island, not in a "Riverside")
+        if state_abbr_mask & adm_all_exact != 0 {
+            score += 0.2;
+        }
         for (k, (q, digits)) in nums.iter().enumerate() {
             let digits = *digits;
             // `interpolate` is an explicit opt-in that the query is complete: a trailing house number ("Wien,
@@ -3082,6 +3088,9 @@ fn run(
             }
             if k < 32 && num_named & (1 << k) != 0 {
                 score += 0.5;
+                continue;
+            }
+            if unit_k == Some(k) {
                 continue;
             }
             if allow_street_house && num == NONE && interp == 0 && e.nnum > 0 {
@@ -3180,6 +3189,19 @@ fn run(
                         true
                     });
                 }
+                // Chile's numbers with a zero in front are text too, and "0355" is not the 355 found above. Without the zero they are found if there is no such house.
+                if s.meta.cc == "cl" && digits > 0 && (q.starts_with('0') || found.is_none_or(|f| f.1 < 1.2)) {
+                    s.nums(&e, |i, h| {
+                        if h.n == u32::MAX && eq_norm_num(h.rest, q) {
+                            found = Some((i, 1.2, h.x, h.y));
+                            return false;
+                        }
+                        if h.n == u32::MAX && found.is_none() && eq_norm_num(h.rest.trim_start_matches('0'), q) {
+                            found = Some((i, 0.8, h.x, h.y));
+                        }
+                        true
+                    });
+                }
                 // A Bulgarian block, however the map writes it, else the plain number
                 if s.meta.cc == "bg" && digits == 0 && found.is_none() {
                     if let Some(block) = bg_block(q) {
@@ -3189,6 +3211,20 @@ fn run(
                                 found = Some((i, if is_block { 1.2 } else { 0.8 }, h.x, h.y));
                             }
                             !is_block
+                        });
+                    }
+                }
+                // "825 303 West Jefferson Street", "3S 544 Elizabeth Avenue": in some American registers the number is of two words
+                if s.meta.cc == "us" && digits > 0 {
+                    if let Some((second, _)) = nums.get(k + 1).filter(|n| n.1 > 0 && n.1 <= 4) {
+                        let both = format!("{rest}{second}");
+                        s.nums(&e, |i, h| {
+                            if h.n == lead && eq_norm_num(h.rest, &both) {
+                                found = Some((i, 1.2, h.x, h.y));
+                                unit_k = Some(k + 1);
+                                return false;
+                            }
+                            h.n <= lead
                         });
                     }
                 }

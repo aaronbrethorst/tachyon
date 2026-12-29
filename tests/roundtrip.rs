@@ -1392,6 +1392,9 @@ fn american_registers_find_numbered_streets_states_and_postal_towns() {
         ("Rhode Island Avenue Northwest", "1426 1/2", "", "null", r#"["DC","Washington"]"#),
         ("South 8950 West", "3057", "", "null", r#"["UT","Magna"]"#),
         ("South 2700 West", "3057", "", "null", r#"["UT","Magna"]"#),
+        ("West Jefferson Street", "825", "", "null", r#"["IL","Springfield"]"#),
+        ("West Jefferson Street", "825 303", "", "null", r#"["IL","Springfield"]"#),
+        ("Elizabeth Avenue", "3S 544", "", "null", r#"["IL","Warrenville"]"#),
     ];
     let mx: &[Row] = &[
         ("CALLE 42", "480", "97000", "null", r#"["Yucatán","Mérida"]"#),
@@ -1442,6 +1445,9 @@ fn american_registers_find_numbered_streets_states_and_postal_towns() {
         ("428 M St NW, Washington, DC", "M Street Northwest", "428", "Washington", "District of Columbia"),
         ("1426 1/2 Rhode Island Ave NW, Washington, DC", "Rhode Island Avenue Northwest", "1426 1/2", "Washington", "District of Columbia"),
         ("3057 S 8950 W, Magna, UT", "South 8950 West", "3057", "Magna", "Utah"),
+        ("825 303 W Jefferson St, Springfield, IL", "West Jefferson Street", "825 303", "Springfield", "Illinois"),
+        ("825 W Jefferson St, Springfield, IL", "West Jefferson Street", "825", "Springfield", "Illinois"),
+        ("3S 544 Elizabeth Ave, Warrenville, IL", "Elizabeth Avenue", "3S 544", "Warrenville", "Illinois"),
         ("Calle 42 480, 97000 Mérida", "CALLE 42", "480", "Mérida", "Yucatán"),
         ("Calle 480 42, Mérida, Yucatán", "CALLE 480", "42", "Mérida", "Yucatán"),
         ("Calle 27-D Diagonal 416, 97143 Mérida", "CALLE 27-D DIAGONAL", "416", "Mérida", "Yucatán"),
@@ -1457,6 +1463,50 @@ fn american_registers_find_numbered_streets_states_and_postal_towns() {
         let p = &v["features"][0]["properties"];
         let got = ["street", "housenumber", "city", "state"].map(|k| p[k].as_str().unwrap_or(""));
         assert_eq!(got, [street, number, town, state], "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn argentine_streets_get_the_province_and_chilean_zeros_count() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-ar-cl", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let house = |cc: &str, street: &str, number: &str, city: &str, county: &str, state: &str, lon: f64| tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        street: street.into(),
+        housenumber: number.into(),
+        city: city.into(),
+        county: county.into(),
+        state: state.into(),
+        cc: cc.into(),
+        lon,
+        lat: -53.8,
+        ..Default::default()
+    };
+    // one object of Río Grande names the province, the street does not
+    let mut b = Builder::new("ar", text::country_langs("ar"));
+    b.add(&house("ar", "Avenida Belgrano", "10", "Río Grande", "Departamento Río Grande", "Tierra del Fuego", -67.70));
+    b.add(&house("ar", "Cabo Domingo", "748", "Río Grande", "Departamento Río Grande", "", -67.72));
+    b.finish(&dir.join("ar.idx"), "test").unwrap();
+    // 355 and 0355 are two houses, on the two sides of the street's origin
+    let mut b = Builder::new("cl", text::country_langs("cl"));
+    b.add(&house("cl", "Rio Maullin", "355", "Linares", "Linares", "Maule", -71.60));
+    b.add(&house("cl", "Rio Maullin", "0355", "Linares", "Linares", "Maule", -71.61));
+    b.add(&house("cl", "Rio Maullin", "0673", "Linares", "Linares", "Maule", -71.62));
+    b.finish(&dir.join("cl.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (query, number, state) in [
+        ("Cabo Domingo 748, Río Grande, Tierra del Fuego", "748", "Tierra del Fuego"),
+        ("Rio Maullin 355, Linares, Maule", "355", "Maule"),
+        ("Rio Maullin 0355, Linares, Maule", "0355", "Maule"),
+        ("Rio Maullin 673, Linares, Maule", "0673", "Maule"),
+    ] {
+        let hits = w.search(&Query { q: query.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        let got = ["housenumber", "state"].map(|k| p[k].as_str().unwrap_or(""));
+        assert_eq!(got, [number, state], "{query}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -897,7 +897,12 @@ fn number_places<T>(nums: &mut Vec<T>, at: impl Fn(&T) -> (u32, i32, i32), same:
     }
     *nums = kept;
 }
-fn leading(h: &str) -> u32 {
+/// The digits a house number begins with, else `u32::MAX`. In Chile "0355" is not 355 but a house on the other side of
+/// the street's origin (`zeros`), so it stays text.
+fn leading(h: &str, zeros: bool) -> u32 {
+    if zeros && h.starts_with('0') && h.len() > 1 {
+        return u32::MAX;
+    }
     let d: String = h.chars().take_while(|c| c.is_ascii_digit()).collect();
     d.parse().unwrap_or(u32::MAX)
 }
@@ -1981,6 +1986,31 @@ impl Builder {
         }
     }
 
+    /// Argentina's map data leaves out the province of many streets (all of Río Grande in Tierra del Fuego), and an address
+    /// written with it then has words that nothing matches. The other places of the same town and department know it.
+    fn name_states(&mut self) {
+        if self.cc != "ar" {
+            return;
+        }
+        let mut votes: FxMap<(u32, u32), FxMap<u32, u32>> = FxMap::default();
+        for &[city, _, county, state, _, _] in &self.n.adms {
+            if city != 0 && county != 0 && state != 0 {
+                *votes.entry((city, county)).or_default().entry(state).or_default() += 1;
+            }
+        }
+        for [city, _, county, state, _, _] in &mut self.n.adms {
+            if *state != 0 {
+                continue;
+            }
+            let Some(named) = votes.get(&(*city, *county)) else { continue };
+            // (more than half of them, so that one mistagged object does not decide)
+            let all: u32 = named.values().sum();
+            if let Some((&name, _)) = named.iter().find(|&(_, &n)| 2 * n > all) {
+                *state = name;
+            }
+        }
+    }
+
     pub fn finish(mut self, out: &Path, built: &str) -> io::Result<Stats> {
         if !self.reg_pending.is_empty() {
             self.finish_registers();
@@ -1997,6 +2027,8 @@ impl Builder {
             synonyms.truncate(text::MAX_SYNONYMS);
         }
         let synonyms_ref = &synonyms;
+        self.name_states();
+        let zeros = self.cc == "cl";
         let strs = &self.n.strs;
         let classes = &self.n.classes;
 
@@ -2024,7 +2056,7 @@ impl Builder {
                     type KeyedNum = (u32, String, (u32, i32, i32, u64));
                     for d in part.iter_mut().filter(|d| !d.nums.is_empty()) {
                         let mut keyed: Vec<KeyedNum> =
-                            d.nums.drain(..).map(|n| (leading(strs.get(n.0)), norm_num(strs.get(n.0)), n)).collect();
+                            d.nums.drain(..).map(|n| (leading(strs.get(n.0), zeros), norm_num(strs.get(n.0)), n)).collect();
                         keyed.sort_by(|a, b| (a.0, a.1.len(), &a.1).cmp(&(b.0, b.1.len(), &b.1)));
                         number_places(
                             &mut keyed,
@@ -2409,7 +2441,7 @@ impl Builder {
                     let (mut pn, mut px, mut py) = (0u32, unit(d.x), unit(d.y));
                     for (h, x, y, _) in &d.nums {
                         let h = strs.get(*h);
-                        let lead = leading(h);
+                        let lead = leading(h, zeros);
                         let digits = h.chars().take_while(|c| c.is_ascii_digit()).count();
                         let rest = if lead == u32::MAX { h } else { &h[digits..] };
                         let mut end = rest.len().min(255);

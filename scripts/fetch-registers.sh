@@ -474,10 +474,16 @@ fetch_overture() {
   #   ca/countrywide  Statistics Canada National Address Register, Statistics Canada Open Licence (attribution)
   #   uy/*/regionwide IDE Uruguay, open data licence of Uruguay (attribution)
   #   br/*/statewide  IBGE CNEFE, CC0 according to Overture's list
-  #   us/ms/*         Mississippi (MARIS), no restrictions on use
+  #   us/ms/*         Mississippi (MARIS), no restrictions on use; DeSoto County, no restrictions
+  #   us/mn/statewide MnGeo, may be used for any purpose and passed on (https://mn.gov/mngeo/gis-data-and-maps/disclaimer.jsp)
+  #   us/or/statewide Oregon GEOHub, no release agreement required (https://geohub.oregon.gov/pages/terms-of-use)
+  #   us/ma/statewide MassGIS and us/co/statewide Colorado OIT, public domain according to OpenAddresses
+  #   us/fl/*         Palm Beach and Orange County, public records of Florida like the other counties
+  #   ca/yt/province  Government of Yukon, Open Government Licence - Yukon (attribution)
   #   us/mi/oakland, us/ca/los_angeles, us/ny/city_of_new_york  open data terms of the counties and of NYC
   local open_datasets='(ee|li|rs|mx|ca)/countrywide|Stadfangaskrá|uy/[a-z]{2}/regionwide|br/[a-z]{2}/statewide'
-  open_datasets+='|us/ms/statewide-(west|east)|us/mi/oakland|us/ca/los_angeles|us/ny/city_of_new_york'
+  open_datasets+='|us/(co|ma|mn|or)/statewide|us/fl/(palm_beach|orange)|ca/yt/province|us/ms/statewide-(west|east)|us/mi/oakland|us/ca/los_angeles|us/ny/city_of_new_york'
+  open_datasets+='|us/ms/(adams|alcorn|chickasaw|choctaw|claiborne|coahoma|covington|desoto|harrison|itawamba|jefferson|jones|lafayette|noxubee|oktibbeha|pearl_river|prentiss|smith|wayne|webster|winston)'
   echo "Exporting Overture Maps Addresses ($release, excluding proprietary licenses) for $ccs to per-country $OUT/<cc>.ndjson.zst..."
   duckdb -c "
     INSTALL spatial; LOAD spatial; INSTALL httpfs; LOAD httpfs;
