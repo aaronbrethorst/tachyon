@@ -2437,6 +2437,8 @@ fn run(
             dup_mask |= 1 << i;
         }
     }
+    let letter_mask =
+        (0..nt.min(32)).filter(|&i| words[i].len() == 1 && words[i].as_bytes()[0].is_ascii_alphabetic()).fold(0u32, |m, i| m | 1 << i);
     let query_mask = if nt >= 32 { u32::MAX } else { (1u32 << nt) - 1 };
     // When a comma separates `<street>, <city>` and a street-kind token or German/Dutch street suffix appears
     // strictly before the comma, a candidate street matching only post-comma words in its display name has
@@ -3048,6 +3050,10 @@ fn run(
             || (!only_street_kind
                 && !swapped_street
                 && ((unmatched_non_kind == 0 && partial.is_none()) || (cov >= 0.99 && (exact_name_mask & !kind_mask) != 0)));
+        // "Norte 50 3820, Gustavo A. Madero" is not in the "Norte 50-A": the town has the letter
+        if s.meta.cc == "mx" && e.kind == 1 && exact_name_mask & adm_near_exact & letter_mask & !dup_mask != 0 {
+            score -= 0.3;
+        }
         // ("5 Reid Street, RI" is in Rhode Island, not in a "Riverside")
         if state_abbr_mask & adm_all_exact != 0 {
             score += 0.2;
@@ -3057,7 +3063,7 @@ fn run(
             // `interpolate` is an explicit opt-in that the query is complete: a trailing house number ("Wien,
             // Musterstraße 47") is then not one still being typed, or it could never be interpolated.
             let typing = !last_text && !p.interpolate && k == nums.len() - 1;
-            if digits == 0 && !text::is_text_house_number(q) {
+            if digits == 0 && !text::is_text_house_number(q) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
                 // Country-shaped postcode (`text::parse_for` gives it no leading digits). A house number is never
                 // read from it; entries without a postcode neither gain nor lose.
                 let tail = postcode_tail(q);
@@ -3186,6 +3192,16 @@ fn run(
                 if s.meta.cc == "cz" && digits > 0 && unmatched_non_kind == 0 && partial.is_none() && found.is_none_or(|f| f.1 < 0.8) {
                     s.nums(&e, |i, h| {
                         if h.n == u32::MAX && eq_evidence_num(h.rest, q) {
+                            found = Some((i, 1.2, h.x, h.y));
+                            return false;
+                        }
+                        true
+                    });
+                }
+                // A Mexican block and lot, however the register writes it
+                if s.meta.cc == "mx" && digits == 0 && found.is_none() && q.contains("lote") {
+                    s.nums(&e, |i, h| {
+                        if h.n == u32::MAX && text::mx_lot_key(h.rest) == *q {
                             found = Some((i, 1.2, h.x, h.y));
                             return false;
                         }
@@ -3812,7 +3828,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     for (k, (q, digits)) in nums.iter().enumerate() {
         let digits = *digits;
         let typing = !last_text && !p.interpolate && k + 1 == nums.len();
-        if digits == 0 && !text::is_text_house_number(q) {
+        if digits == 0 && !text::is_text_house_number(q) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
             if !postcode.is_empty() {
                 let tail = postcode_tail(q);
                 if postcode == q.as_str() {
