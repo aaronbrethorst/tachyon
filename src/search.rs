@@ -1131,6 +1131,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     // letters, and how many of them are the leading number. A number inside a name ("国道266号", "US-101") is a
     // word of the text like any other.
     let parsed = parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc));
+    last_text |= parsed.half_street_num;
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let preserve_last = last_text && !p.q.trim_end().ends_with('.');
     let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);
@@ -3444,6 +3445,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     let all = words_of(q_str, langs);
     let mut last_text = all.last().is_some_and(|w| !w.as_bytes()[0].is_ascii_digit());
     let parsed = parse_of(q_str, text::PostcodeMode::from_cc(&s.meta.cc));
+    last_text |= parsed.half_street_num;
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let preserve_last = last_text && !q_str.trim_end().ends_with('.');
     let (text_words, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);
