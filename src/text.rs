@@ -98,6 +98,8 @@ pub fn country_langs(cc: &str) -> u64 {
         "nl" | "sr" => NL,
         "fr" | "mc" | "sn" | "ci" | "ml" | "bf" | "ne" | "tg" | "bj" | "cm" | "ga" | "cg" | "cd" | "mg" | "ht" => FR,
         "gb" | "ie" | "us" | "au" | "nz" | "za" | "in" | "ng" | "gh" | "ke" | "jm" | "im" | "gg" | "je" => EN,
+        "ag" | "ai" | "bb" | "bm" | "bs" | "dm" | "gd" | "gi" | "kn" | "ky" | "lc" | "ms" | "tc" | "tt" | "vc" | "vg" => EN,
+        "bz" => EN | ES,
         // (streets in English beside those of the country's own language)
         "bd" | "bt" | "kh" | "lk" | "mm" | "mv" | "np" | "pk" | "cn" | "tw" => EN,
         // (the island states of the Pacific)
@@ -1077,7 +1079,7 @@ const ABBR_HU: &[(&str, &str)] =
 const ABBR_EL: &[(&str, &str)] = &[("λεωφ", "λεωφοροσ"), ("πλ", "πλατεια"), ("οδ", "οδοσ"), ("παρ", "παροδοσ"), ("leof", "leoforos")];
 const ABBR_SV: &[(&str, &str)] = &[("gt", "gatan"), ("vg", "vagen"), ("pl", "platsen"), ("gr", "grand")];
 const ABBR_NO: &[(&str, &str)] = &[("gt", "gata"), ("vn", "veien"), ("pl", "plass")];
-const ABBR_DA: &[(&str, &str)] = &[("gd", "gade"), ("blvd", "boulevard"), ("pl", "plads")];
+const ABBR_DA: &[(&str, &str)] = &[("gd", "gade"), ("blvd", "boulevard"), ("pl", "plads"), ("aqquserna", "aqq"), ("aqqusernga", "aqq")];
 const ABBR_FI: &[(&str, &str)] = &[("kt", "katu"), ("pk", "polku"), ("kj", "kuja"), ("rn", "ranta")];
 const ABBR_LT: &[(&str, &str)] = &[("aik", "aikste"), ("skg", "skersgatvis")];
 const ABBR_LV: &[(&str, &str)] =
@@ -1156,6 +1158,10 @@ fn canon_inner(w: &str, langs: u64, expand_short: bool) -> String {
                 return umlaut(&format!("{w}asse"));
             }
             return umlaut(w);
+        }
+        // "Kalverstr" is "Kalverstraat"
+        if langs & NL != 0 && w.len() > 5 && w.ends_with("str") {
+            return format!("{w}aat");
         }
     }
     w.to_string()
@@ -1455,7 +1461,7 @@ fn uk_postcode(t: &str, next: Option<&str>) -> Option<(String, bool)> {
 /// (excluding PostNL's unused `SA`, `SD`, `SS`). Gated to NL shards by `parse_for` so four-digit postcodes or
 /// house numbers followed by two-letter words (`3100 St Pölten`, `1010 Am Graben`, `1234 NE Main St`) in other
 /// countries are never eaten.
-fn nl_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
+pub(crate) fn nl_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
     fn valid_pair(p: &[u8]) -> bool {
         p.len() == 2
             && p[0].is_ascii_alphabetic()
@@ -1523,10 +1529,29 @@ pub enum PostcodeMode {
     Asia,
     /// China, Japan, Taiwan (addresses without spaces: `asia::split_joined`)
     Han,
+    /// The Caribbean, Greenland, Puerto Rico (lettered house numbers before or behind the street, postcodes of the islands)
+    Caribbean,
+    /// France and its overseas territories, Monaco, Haiti (`2 bis`, `17 ter`)
+    Fr,
+    /// Spanish-speaking Central America and Caribbean (`6a Calle 3-27`, `Calle 17 #1001`: the house number stands last)
+    Central,
 }
 
 impl PostcodeMode {
-    pub const COUNT: usize = 19;
+    pub const COUNT: usize = 22;
+
+    /// The rules for a query in the shard of `cc`. Puerto Rico is in the shard of the United States, Aruba and Curaçao in
+    /// that of the Netherlands.
+    #[inline]
+    pub fn of(cc: &str, q: &str) -> Self {
+        if cc == "us" && crate::caribbean::is_puerto_rico(q) {
+            return Self::Caribbean;
+        }
+        if cc == "nl" && crate::caribbean::is_dutch_caribbean(q) {
+            return Self::Caribbean;
+        }
+        Self::from_cc(cc)
+    }
 
     #[inline]
     pub fn from_cc(cc: &str) -> Self {
@@ -1550,6 +1575,11 @@ impl PostcodeMode {
             "ae" | "af" | "am" | "az" | "bd" | "bh" | "bn" | "id" | "in" | "iq" | "ir" | "jo" | "kh" | "kw" | "la" | "lb" | "lk" | "mm"
             | "mv" | "my" | "np" | "om" | "ph" | "pk" | "ps" | "qa" | "sa" | "sg" | "sy" | "th" | "uz" | "vn" | "ye" => Self::Asia,
             "cn" | "jp" | "tw" => Self::Han,
+            "ag" | "ai" | "bb" | "bm" | "bs" | "bz" | "dm" | "gd" | "gl" | "jm" | "kn" | "ky" | "lc" | "ms" | "tc" | "tt" | "vc" | "vg" => {
+                Self::Caribbean
+            }
+            "fr" | "ht" | "mc" => Self::Fr,
+            "cr" | "cu" | "do" | "gt" | "hn" | "ni" | "pa" | "sv" => Self::Central,
             _ => Self::Default,
         }
     }
@@ -2347,6 +2377,9 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     } else if mode == PostcodeMode::Asia {
         apart = crate::asia::write_out_moo(q);
         &*apart
+    } else if mode == PostcodeMode::Central || (mode == PostcodeMode::Caribbean && crate::caribbean::is_puerto_rico(q)) {
+        apart = crate::caribbean::write_out(q);
+        &*apart
     } else {
         q
     };
@@ -2360,13 +2393,13 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
     let mut out = Parsed::default();
     let mut num_at = None;
     let mut n_nums = 0;
-    let roles = if matches!(mode, PostcodeMode::Asia | PostcodeMode::Han) {
+    let roles = if matches!(mode, PostcodeMode::Asia | PostcodeMode::Han | PostcodeMode::Caribbean | PostcodeMode::Central) {
         let segs: Vec<Vec<&str>> =
             q.split_inclusive([',', ';']).map(|s| s.trim_end_matches([',', ';']).split_whitespace().collect()).collect();
-        if mode == PostcodeMode::Han {
-            crate::asia::han_roles(&segs)
-        } else {
-            crate::asia::roles(&segs)
+        match mode {
+            PostcodeMode::Han => crate::asia::han_roles(&segs),
+            PostcodeMode::Asia => crate::asia::roles(&segs),
+            _ => crate::caribbean::roles(&segs, mode == PostcodeMode::Central),
         }
     } else {
         Vec::new()
@@ -2575,7 +2608,14 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         continue;
                     }
                 }
-                PostcodeMode::Default | PostcodeMode::Pl | PostcodeMode::Co | PostcodeMode::Asia | PostcodeMode::Han => {}
+                PostcodeMode::Default
+                | PostcodeMode::Pl
+                | PostcodeMode::Co
+                | PostcodeMode::Asia
+                | PostcodeMode::Han
+                | PostcodeMode::Caribbean
+                | PostcodeMode::Central
+                | PostcodeMode::Fr => {}
                 // Australian land without a house number yet has the number of its lot ("Lot 4 Marion Road")
                 PostcodeMode::UnitSlash => {
                     let lot = next.map(|n| n.trim_matches(|c: char| !c.is_alphanumeric())).filter(|n| {
@@ -2656,6 +2696,16 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         continue;
                     }
                 }
+            }
+            // "2 bis", "17 ter": a house of its own beside number 2, as the shard stores it ("2bis")
+            let numbered_twice = ["bis", "ter", "quater"].iter().any(|b| t.eq_ignore_ascii_case(b));
+            if attach_letter && numbered_twice && mode == PostcodeMode::Fr {
+                if let Some((num, _)) = out.nums.last_mut() {
+                    num.push_str(&crate::build::norm_num(t));
+                }
+                attach_letter = false;
+                attach_block = false;
+                continue;
             }
             // Building / block suffixes immediately after a house number ("11 k-56", "20 k-8", "8 k-34",
             // "11A k-2", or spaced "11 k 56" / "11 k. 56") attach onto the house number so they match the

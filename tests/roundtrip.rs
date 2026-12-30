@@ -8141,3 +8141,52 @@ fn asian_house_numbers_and_objects_named_like_them() {
     assert_eq!(first("B10, Mumbai")["name"], "B10");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// In Spanish-speaking Central America the number stands behind the street, which often has a number itself.
+#[test]
+fn central_american_numbered_streets() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon_central_american_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = |id: u64, kind: Kind, name: &str, street: &str, number: &str, key: &str, value: &str| Place {
+        osm_type: b'N',
+        osm_id: id,
+        kind,
+        names: if name.is_empty() { vec![] } else { vec![name.into()] },
+        street: street.into(),
+        housenumber: number.into(),
+        city: if name == "San Salvador" { String::new() } else { "San Salvador".into() },
+        postcode: if name == "San Salvador" { String::new() } else { "1103".into() },
+        lon: -89.2 + id as f64 / 1e4,
+        lat: 13.7,
+        importance: if name == "San Salvador" { 0.7 } else { 0.1 },
+        key: key.into(),
+        value: value.into(),
+        cc: "sv".into(),
+        ..Default::default()
+    };
+    let mut b = Builder::new("sv", 0);
+    b.add(&place(1, Kind::Place, "San Salvador", "", "", "place", "city"));
+    b.add(&place(2, Kind::Street, "6a Calle Oriente", "", "", "highway", "residential"));
+    b.add(&place(3, Kind::House, "", "6a Calle Oriente", "3-27", "building", "yes"));
+    b.add(&place(4, Kind::House, "", "6a Calle Oriente", "217", "building", "yes"));
+    b.add(&place(5, Kind::Street, "Calle 17", "", "", "highway", "residential"));
+    b.add(&place(6, Kind::House, "", "Calle 17", "1001", "building", "yes"));
+    b.add(&place(7, Kind::Poi, "Casa 13", "", "", "building", "yes"));
+    b.finish(&dir.join("sv.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let first = |q: &str| {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        v["features"][0]["properties"].clone()
+    };
+    assert_eq!(first("6a Calle Oriente 3-27, 1103 San Salvador")["housenumber"], "3-27");
+    assert_eq!(first("6ª C. Ote. 217, San Salvador")["housenumber"], "217");
+    assert_eq!(first("6a calle oriente 217 san salvador 1103")["housenumber"], "217");
+    assert_eq!(first("Calle 17 #1001, San Salvador")["housenumber"], "1001");
+    assert_eq!(first("Calle 17, San Salvador")["name"], "Calle 17");
+    assert_eq!(first("Casa 13, San Salvador")["name"], "Casa 13");
+    let _ = std::fs::remove_dir_all(&dir);
+}

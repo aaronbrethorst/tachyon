@@ -6,6 +6,7 @@
 pub mod asia;
 pub mod batch;
 pub mod build;
+mod caribbean;
 pub mod category;
 pub mod dump;
 #[cfg(feature = "ffi")]

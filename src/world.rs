@@ -520,7 +520,7 @@ impl World {
             !hits.is_empty() && {
                 let h = &hits[0];
                 let s = &self.shards[h.shard as usize];
-                let parsed = search::parse_of(&p.q, crate::text::PostcodeMode::from_cc(&s.meta.cc));
+                let parsed = search::parse_of(&p.q, crate::text::PostcodeMode::of(&s.meta.cc, &p.q));
                 let has_pc = parsed.nums.iter().any(|(q, d)| (*d == 0 || *d >= 4) && q.len() >= 4 && !crate::text::is_text_house_number(q));
                 has_pc && {
                     // A sole 4-digit number that already matched as a street house number (e.g. "1600 Pennsylvania Ave")
@@ -756,7 +756,7 @@ impl World {
                 }
             }
             let langs = s.effective_langs();
-            let mode = crate::text::PostcodeMode::from_cc(&s.meta.cc);
+            let mode = crate::text::PostcodeMode::of(&s.meta.cc, &p.q);
             let mode_parsed;
             let parsed = if mode != crate::text::PostcodeMode::Default {
                 mode_parsed = search::parse_of(&p.q, mode);
@@ -936,7 +936,7 @@ impl World {
                 }
             }
             let langs = s.effective_langs();
-            let mode = crate::text::PostcodeMode::from_cc(&s.meta.cc);
+            let mode = crate::text::PostcodeMode::of(&s.meta.cc, &p.q);
             let mode_parsed;
             let parsed = if mode != crate::text::PostcodeMode::Default {
                 mode_parsed = search::parse_of(&p.q, mode);
@@ -1985,7 +1985,7 @@ impl World {
             let atype_str = if is_house { "house" } else { ATYPE[ent_atype(&e)] };
             put_str(&mut out, &mut first, "type", atype_str);
             if let Some(mq) = match_q {
-                let parsed = crate::text::parse_for(&mq.q, crate::text::PostcodeMode::from_cc(&s.meta.cc));
+                let parsed = crate::text::parse_for(&mq.q, crate::text::PostcodeMode::of(&s.meta.cc, &mq.q));
                 let exact_hnr = e.hnr != NONE && {
                     let hnr = strs.get(e.hnr, &mut buf);
                     let orient = search::has_orientation_numbers(&s.meta.cc);
@@ -2466,6 +2466,9 @@ fn postcode_country(q: &str) -> Option<&'static str> {
     for raw in s.split_whitespace() {
         let t = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
         let tb = t.as_bytes();
+        if let Some(cc) = crate::caribbean::country_of_postcode(t) {
+            return Some(cc);
+        }
         if t.is_ascii() {
             if let Some((cc, _)) = crate::text::strip_postal_country_prefix(t) {
                 return Some(cc);

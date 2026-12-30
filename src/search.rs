@@ -1157,9 +1157,10 @@ fn strip_de_place_qualifiers(words: &mut Vec<&str>, after_comma_mask: &mut u32) 
 }
 
 fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
-    let mode = text::PostcodeMode::from_cc(&s.meta.cc);
+    let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
     let out = search_shard_as(s, shard, p, memo, mode);
-    if !matches!(mode, text::PostcodeMode::Asia | text::PostcodeMode::Han) {
+    use text::PostcodeMode as Mode;
+    if !matches!(mode, Mode::Asia | Mode::Han | Mode::Caribbean | Mode::Central) {
         return out;
     }
     // "Building 38, Tegal" and "No.1 Basic Education Primary School" are names of objects. When the number read as
@@ -1169,12 +1170,26 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         return out;
     }
     let (read, read_plain) = (parse_of(&p.q, mode), parse_of(&p.q, text::PostcodeMode::Default));
-    if read.nums == read_plain.nums {
+    if read.nums == read_plain.nums && read.text == read_plain.text {
         return out;
     }
-    let plain = search_shard_as(s, shard, p, memo, text::PostcodeMode::Default);
+    // ("Calle 19 51, San José" is no. 51 of a numbered street; read as two numbers it is anything with one of them)
+    if matches!(mode, Mode::Caribbean | Mode::Central) && (1..read_plain.nums.len()).contains(&read.nums.len()) {
+        return out;
+    }
+    let mut p = std::borrow::Cow::Borrowed(p);
+    if mode == Mode::Central && p.q.contains(crate::caribbean::ORDINALS) {
+        crate::caribbean::plain_ordinals(&mut p.to_mut().q);
+    }
+    let plain = search_shard_as(s, shard, &p, memo, text::PostcodeMode::Default);
     // (an object that has the "number" as a word of its name has more of the query than a town without the number)
     let as_word = read_plain.nums.len() < read.nums.len();
+    // Towns of the Caribbean and Central America have names that stand in many countries, and a town without the number
+    // would come before "Casa 13, San José" and "B20, San Rafael" themselves.
+    let label = || read.text.split_whitespace().count() < read_plain.text.split_whitespace().count();
+    if matches!(mode, Mode::Caribbean | Mode::Central) && !plain.0.is_empty() && (as_word || label()) {
+        return plain;
+    }
     let score = |r: &[Hit]| r.first().map_or(f32::NEG_INFINITY, |h| h.score);
     if plain.1 && !plain.0.is_empty() && (as_word || score(&plain.0) > score(&out.0)) {
         plain
@@ -1469,7 +1484,7 @@ fn without_comma_segments(
     }
     let langs = s.effective_langs();
     let syn = &s.meta.synonyms;
-    let mode = text::PostcodeMode::from_cc(&s.meta.cc);
+    let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
     let has_orig_pc = orig_nums.iter().any(|(_, d)| *d == 0 || *d >= 4);
 
     let is_noise_seg = |seg: &str| -> bool {
@@ -1746,7 +1761,7 @@ fn run(
         }
     }
     let has_filter = flt.is_some();
-    let unit = parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc)).unit.clone();
+    let unit = parse_of(&p.q, text::PostcodeMode::of(&s.meta.cc, &p.q)).unit.clone();
     let allow_houses = flt.is_none_or(Filter::allows_house_number);
     let has_tag_filter = flt.is_some_and(|f| !f.include.is_empty() || !f.exclude.is_empty());
     let allow_atype = match flt.filter(|f| !f.layers.is_empty()) {
@@ -1815,7 +1830,7 @@ fn run(
     // comma, next to the street's own name.
     let before_comma_mask = if after_comma_mask != 0 { (((1u64 << nt.min(32)) - 1) as u32) & !after_comma_mask } else { 0 };
     let place_first = before_comma_mask != 0
-        && !parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc)).house_before_comma
+        && !parse_of(&p.q, text::PostcodeMode::of(&s.meta.cc, &p.q)).house_before_comma
         && kind_mask & before_comma_mask == 0
         && kind_mask & after_comma_mask != 0
         && after_comma_mask & !kind_mask & !connector_mask != 0;
@@ -2482,10 +2497,13 @@ fn run(
     let mut toks = [0u32; 96];
     let mut buf = String::new();
     let block = s.meta.cc == "jp";
-    let han = text::PostcodeMode::from_cc(&s.meta.cc) == text::PostcodeMode::Han;
-    let asia = text::PostcodeMode::from_cc(&s.meta.cc) == text::PostcodeMode::Asia;
+    let han = text::PostcodeMode::of(&s.meta.cc, &p.q) == text::PostcodeMode::Han;
+    let asia = matches!(
+        text::PostcodeMode::of(&s.meta.cc, &p.q),
+        text::PostcodeMode::Asia | text::PostcodeMode::Caribbean | text::PostcodeMode::Central
+    );
     // (in Colombia "15-90" is 90 m past the 15th street)
-    let no_range = block || s.meta.cc == "co";
+    let no_range = block || matches!(s.meta.cc.as_str(), "co" | "gt" | "hn");
     let mut dup_mask = 0u32;
     for i in 0..nt.min(32) {
         if words.iter().filter(|&&w| w == words[i]).count() >= 2 {
@@ -3667,7 +3685,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     let langs = s.effective_langs();
     let all = words_of(q_str, langs);
     let mut last_text = all.last().is_some_and(|w| !w.as_bytes()[0].is_ascii_digit());
-    let parsed = parse_of(q_str, text::PostcodeMode::from_cc(&s.meta.cc));
+    let parsed = parse_of(q_str, text::PostcodeMode::of(&s.meta.cc, q_str));
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let preserve_last = last_text && !q_str.trim_end().ends_with('.');
     let (text_words, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);

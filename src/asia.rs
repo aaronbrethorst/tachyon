@@ -180,16 +180,16 @@ pub enum Role {
     Skip,
 }
 
-fn clean(t: &str) -> &str {
+pub(crate) fn clean(t: &str) -> &str {
     t.trim_matches(|c: char| !c.is_alphanumeric())
 }
 
-fn has_digit(t: &str) -> bool {
+pub(crate) fn has_digit(t: &str) -> bool {
     t.bytes().any(|b| b.is_ascii_digit())
 }
 
 /// `House`, `No.`, `Plot` before a number.
-fn is_label(t: &str) -> bool {
+pub(crate) fn is_label(t: &str) -> bool {
     const LABELS: &[&str] = &[
         "no",
         "h.no",
@@ -203,6 +203,9 @@ fn is_label(t: &str) -> bool {
         "room",
         "bldg",
         "building",
+        "casa",
+        "local",
+        "lote",
         "منزل",
         "بنايه",
         "بناية",
@@ -215,7 +218,7 @@ fn is_label(t: &str) -> bool {
 }
 
 /// `12`, `12a`, `13/39`, `21-B`, but not `3rd`, `5-tor` or `1-ին`, which are parts of a name.
-fn is_number(t: &str) -> bool {
+pub(crate) fn is_number(t: &str) -> bool {
     let t = clean(t);
     // (Cambodia: "52Eo", "16AE0", "6EEo" are a house and its floor)
     let tail = t.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -237,7 +240,7 @@ fn is_number(t: &str) -> bool {
 }
 
 /// `C10/21`, `R735`, `B-71`, `XI/547`, `House-39`.
-fn is_lettered(t: &str) -> bool {
+pub(crate) fn is_lettered(t: &str) -> bool {
     let t = clean(t);
     let letters = t.bytes().take_while(u8::is_ascii_alphabetic).count();
     let rest = &t[letters..];
@@ -250,12 +253,12 @@ fn is_lettered(t: &str) -> bool {
 }
 
 /// Digits enough for a postcode: `54570`, `71797-57316`.
-fn is_postcode(t: &str) -> bool {
+pub(crate) fn is_postcode(t: &str) -> bool {
     let t = clean(t);
     t.len() >= 5 && t.bytes().all(|b| b.is_ascii_digit() || b == b'-') && t.bytes().take_while(u8::is_ascii_digit).count() >= 5
 }
 
-fn number(t: &str) -> Role {
+pub(crate) fn number(t: &str) -> Role {
     let t = clean(t);
     Role::Number(crate::build::norm_num(t), t.bytes().take_while(u8::is_ascii_digit).count())
 }
