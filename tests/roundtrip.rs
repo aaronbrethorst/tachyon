@@ -1211,6 +1211,60 @@ fn house_under_the_next_town_by_any_form_of_its_number() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A postcode of four digits is not the number of a house in the next town, on whichever side of the town it stands.
+#[test]
+fn postcode_is_no_house_under_the_next_town() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-next-town-postcode", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("nz", text::country_langs("nz"));
+    for i in 0..40u32 {
+        let (first, city, postcode) = if i < 20 { (901, "Penrose", "1061") } else { (1001, "Otahuhu", "1062") };
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            street: "Great South Road".into(),
+            housenumber: (first + 5 * (i % 20)).to_string(),
+            city: city.into(),
+            postcode: postcode.into(),
+            cc: "nz".into(),
+            lon: 174.8,
+            lat: -36.9 - f64::from(i) * 0.0003,
+            ..Default::default()
+        });
+    }
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        street: "Great South Road".into(),
+        housenumber: "1061".into(),
+        city: "Otahuhu".into(),
+        postcode: "1062".into(),
+        cc: "nz".into(),
+        lon: 174.8,
+        lat: -36.912,
+        ..Default::default()
+    });
+    b.finish(&dir.join("nz.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (q, number, city) in [
+        ("Great South Road, 1061 Penrose", None, "Penrose"),
+        ("Great South Road, Penrose 1061, New Zealand", None, "Penrose"),
+        ("1061 Penrose, Great South Road 5", None, "Penrose"),
+        // (a postcode that no street here has)
+        ("Great South Road, 1021 Penrose", None, "Penrose"),
+        ("1021 Great South Road, 1061 Penrose", Some("1021"), "Otahuhu"),
+        ("1061 Penrose, 1021 Great South Road", Some("1021"), "Otahuhu"),
+        ("Penrose, 1021 Great South Road", Some("1021"), "Otahuhu"),
+        ("1061 Great South Road, Penrose", Some("1061"), "Otahuhu"),
+        ("Great South Road, 1021, Penrose", Some("1021"), "Otahuhu"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let p = &v["features"][0]["properties"];
+        assert_eq!((p["housenumber"].as_str(), p["city"].as_str()), (number, Some(city)), "{q}: {v}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn bbox_only_finds_common_street_without_center() {
     // issue #23: a very common word ("Hauptstrasse", exceeding CAP_BYTES) with only bbox and no
