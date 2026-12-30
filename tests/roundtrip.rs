@@ -1152,6 +1152,11 @@ fn house_on_the_same_street_under_the_next_town() {
     let (house, street) = (|n: &str, c: &str| (n.to_string(), c.to_string()), |c: &str| (String::new(), c.to_string()));
     let found = ask("3961 South Drexel Avenue, Chicago", None);
     assert_eq!(found[..2], [house("3961", "Hyde Park Township"), street("Chicago")]);
+    // the house is found once, also where it was behind the street already
+    let s = tachyon::format::Shard::open(&dir.join("us.idx")).unwrap();
+    let p = Query { q: "3961 South Drexel Avenue, Chicago".into(), limit: 5, typos: true, ..Default::default() };
+    let hits = tachyon::search::search(&s, 0, &p);
+    assert_eq!(hits.iter().filter(|h| (h.ent, h.num) == (hits[0].ent, hits[0].num)).count(), 1, "{hits:?}");
     // the town asked for comes first where it has the number, a house nowhere is made up
     assert_eq!(ask("3921 South Drexel Avenue, Chicago", None)[0], house("3921", "Chicago"));
     assert_eq!(ask("3999 South Drexel Avenue, Chicago", None)[0], street("Chicago"));

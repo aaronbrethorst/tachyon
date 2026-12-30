@@ -892,6 +892,8 @@ pub fn search_typed(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (V
     let t = std::time::Instant::now();
     let mut out = search_shard(s, shard, p, memo.filter(|m| m.enabled()));
     if let Some(h) = house_in_next_town(s, shard, p, &out.0) {
+        // (it may be further down already, as the answer that lacks the town)
+        out.0.retain(|x| (x.ent, x.num) != (h.ent, h.num));
         out.0.insert(0, h);
         out.0.truncate(p.limit);
     }
