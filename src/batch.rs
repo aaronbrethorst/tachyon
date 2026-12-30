@@ -93,11 +93,15 @@ const MAX_CSV_RECORD: usize = 1 << 20;
 const MAX_CHUNK_BYTES: usize = 16 << 20;
 
 /// Reads one RFC-4180 CSV/TSV record (handling multi-line quoted fields) with a hard byte bound.
+/// As in `split_csv_line`, a quote opens a quoted field only at the start of a field, that is after one of `seps`.
 /// Returns `Ok(false)` on clean EOF before any bytes are read.
-fn read_csv_record<R: BufRead>(reader: &mut R, out: &mut String, max_bytes: usize) -> io::Result<bool> {
+fn read_csv_record<R: BufRead>(reader: &mut R, out: &mut String, seps: &[u8], max_bytes: usize) -> io::Result<bool> {
     use std::io::Read;
     out.clear();
     let mut in_quote = false;
+    // The previous byte closed a quoted field: one more quote makes the pair an escaped quote.
+    let mut closed = false;
+    let mut field_start = true;
     let mut line = String::new();
     loop {
         line.clear();
@@ -109,10 +113,15 @@ fn read_csv_record<R: BufRead>(reader: &mut R, out: &mut String, max_bytes: usiz
         if out.len().saturating_add(n) > max_bytes {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("CSV record exceeds {max_bytes} bytes")));
         }
-        for &b in line.as_bytes() {
-            if b == b'"' {
+        // A BOM before the first header name does not move the start of that field.
+        for &b in line.trim_start_matches('\u{feff}').as_bytes() {
+            if b == b'"' && (in_quote || field_start || closed) {
+                closed = in_quote;
                 in_quote = !in_quote;
+            } else {
+                closed = false;
             }
+            field_start = !in_quote && seps.contains(&b);
         }
         out.push_str(&line);
         if !in_quote {
@@ -292,7 +301,9 @@ impl RowOut {
 pub fn run_io<R: BufRead, W: Write>(w: &World, mut reader: R, mut writer: W, opts: &BatchOpts) -> io::Result<BatchStats> {
     let t0 = Instant::now();
     let mut header_line = String::new();
-    if !read_csv_record(&mut reader, &mut header_line, MAX_CSV_RECORD)? {
+    // Without `--sep` the separator is only known once the header is read: any of those `detect_sep` knows counts.
+    let header_seps = opts.sep.map_or_else(|| b"\t;,".to_vec(), |s| vec![s]);
+    if !read_csv_record(&mut reader, &mut header_line, &header_seps, MAX_CSV_RECORD)? {
         return Ok(BatchStats::default());
     }
     // Strip UTF-8 BOM
@@ -360,7 +371,7 @@ pub fn run_io<R: BufRead, W: Write>(w: &World, mut reader: R, mut writer: W, opt
         parsed_rows.clear();
         let mut chunk_bytes = 0usize;
         while parsed_rows.len() < CHUNK_ROWS && chunk_bytes < MAX_CHUNK_BYTES {
-            if !read_csv_record(&mut reader, &mut record, MAX_CSV_RECORD)? {
+            if !read_csv_record(&mut reader, &mut record, &[sep], MAX_CSV_RECORD)? {
                 break;
             }
             if record.is_empty() {
@@ -535,9 +546,38 @@ mod tests {
         // Multi-line quoted RFC-4180 record
         let mut rd = BufReader::new(&b"\"line1\nline2\",Wien\nnext,Graz\n"[..]);
         let mut rec = String::new();
-        assert!(read_csv_record(&mut rd, &mut rec, MAX_CSV_RECORD).unwrap());
+        assert!(read_csv_record(&mut rd, &mut rec, b",", MAX_CSV_RECORD).unwrap());
         assert_eq!(split_csv_line(&rec, b','), vec!["line1\nline2", "Wien"]);
-        assert!(read_csv_record(&mut rd, &mut rec, MAX_CSV_RECORD).unwrap());
+        assert!(read_csv_record(&mut rd, &mut rec, b",", MAX_CSV_RECORD).unwrap());
         assert_eq!(split_csv_line(&rec, b','), vec!["next", "Graz"]);
+    }
+
+    /// Every record of `table`, read and split the way `run_io` does it.
+    fn records(table: &str, sep: u8) -> Vec<Vec<String>> {
+        let mut rd = BufReader::new(table.as_bytes());
+        let mut rec = String::new();
+        let mut rows = Vec::new();
+        while read_csv_record(&mut rd, &mut rec, &[sep], MAX_CSV_RECORD).unwrap() {
+            rows.push(split_csv_line(rec.trim_start_matches('\u{feff}'), sep));
+        }
+        rows
+    }
+
+    #[test]
+    fn a_quote_inside_an_unquoted_field_does_not_join_rows() {
+        assert_eq!(
+            records("1,Pub 5\" Pipe\r\n2,Stephansplatz 1\r\n3,\"Graben 2, Wien\"\r\n4,Ring 9\r\n", b','),
+            vec![vec!["1", "Pub 5\" Pipe"], vec!["2", "Stephansplatz 1"], vec!["3", "Graben 2, Wien"], vec!["4", "Ring 9"]]
+        );
+        // A comma is no separator in a semicolon table, so the quote after it opens nothing.
+        assert_eq!(records("1;Ring 9,\" Wien\n2;Graz\n", b';'), vec![vec!["1", "Ring 9,\" Wien"], vec!["2", "Graz"]]);
+        // Stray characters after a closing quote are skipped, a quote among them too.
+        assert_eq!(records("\"a\" 5\",b\nc,d\n", b','), vec![vec!["a", "b"], vec!["c", "d"]]);
+    }
+
+    #[test]
+    fn quoted_fields_still_span_lines() {
+        assert_eq!(records("1,\"a \"\"b\"\"\nc\"\n2,\"\"\n", b','), vec![vec!["1", "a \"b\"\nc"], vec!["2", ""]]);
+        assert_eq!(records("\u{feff}\"q\nx\",id\n", b','), vec![vec!["q\nx", "id"]]);
     }
 }
