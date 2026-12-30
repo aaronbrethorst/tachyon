@@ -681,9 +681,10 @@ fn around_mega(
 }
 
 /// Entries of `ex` inside a bounding box. All of them count: the word is met with every cell of the box or, when that
-/// is less work, each of its entries is looked up. `set` holds the most important ones, all of them if `complete`. When more than `MAX_CANDIDATES` lie in the box, those nearest to
-/// its centre (or the map's) are taken. A word whose lists take more than `max_word` is only looked for around the
-/// centre, by its most important entries (`set`), unless the box is small.
+/// is less work, each of its entries is looked up (in a very wide box the `SET_IDS` most important). When more than
+/// `MAX_CANDIDATES` lie in the box, those nearest to its centre (or the map's) are taken. A word whose lists take more
+/// than `max_word` is only looked for around the centre or in a small box, by `set`: its most important entries, all
+/// of them if `complete`.
 #[allow(clippy::too_many_arguments)]
 fn in_bbox(
     s: &Shard,
@@ -699,16 +700,30 @@ fn in_bbox(
     let cell = |v: f64| (v as i32).div_euclid(CELL);
     let (cx, cy) = ([cell((b[0] * UNIT).floor()), cell((b[2] * UNIT).ceil())], [cell((b[1] * UNIT).floor()), cell((b[3] * UNIT).ceil())]);
     let (lon, lat) = center.unwrap_or(((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5));
-    if ex.bytes > max_word && i64::from(cx[1] - cx[0] + 1) * i64::from(cy[1] - cy[0] + 1) > 256 {
-        around(s, lon, lat, set, 300, cands);
-        return;
+    let grid = s.grid_view();
+    if ex.bytes > max_word {
+        let cells = i64::from(cx[1] - cx[0] + 1) * i64::from(cy[1] - cy[0] + 1);
+        if cells > 256 {
+            around(s, lon, lat, set, 300, cands);
+            return;
+        }
+        // ("s": its lists take many megabytes. Of a few cells every entry is taken, scoring tells which have the word)
+        if !complete {
+            let all = cells <= 9;
+            let end = cands.len() + if all { 4000 } else { 1000 };
+            grid.walk_box(cx, cy, |id, _, _| {
+                if cands.len() < end && (all || set.has(id)) {
+                    cands.push(id);
+                }
+            });
+            return;
+        }
     }
     // (squared distance in cells, entry)
     let (mx, my) = (cell(lon * UNIT), cell(lat * UNIT));
     let kx = lat.to_radians().cos();
     let far = |x: i32, y: i32| ((f64::from(x - mx) * kx).powi(2) + f64::from(y - my).powi(2)) as f32;
     let mut found: Vec<(f32, u32)> = Vec::new();
-    let grid = s.grid_view();
     // (a posting takes a byte or two, as does an entry of a cell; a look at an entry costs as much as `LOOK_BYTES`)
     let wide = cx[1] - cx[0] > MAX_BOX_COLS;
     if wide || ex.bytes * LOOK_BYTES < grid.box_bytes(cx, cy) {
@@ -720,12 +735,16 @@ fn in_bbox(
                 Some(h) => h.ent_hot(id, None).0,
                 None => s.ent(id),
             };
-            let (x, y) = (e.x.div_euclid(CELL), e.y.div_euclid(CELL));
-            if x >= cx[0] && x <= cx[1] && y >= cy[0] && y <= cy[1] {
-                found.push((far(x, y), id));
+            // (a street lies in every cell from its first house to its last, not only in that of its middle)
+            let ext = if e.kind == 1 { s.street_ext(&e) } else { None };
+            let [w, n, e, so] = ext.unwrap_or([e.x, e.y, e.x, e.y]).map(|v| v.div_euclid(CELL));
+            let (x, y) = ([w.max(cx[0]), e.min(cx[1])], [so.max(cy[0]), n.min(cy[1])]);
+            if x[0] <= x[1] && y[0] <= y[1] {
+                found.push((far(mx.clamp(x[0], x[1]), my.clamp(y[0], y[1])), id));
             }
             looked += 1;
-            looked < SET_IDS
+            // (a box that is not too wide takes longer to walk than all entries of the word take to look up)
+            !wide || looked < SET_IDS
         });
     } else if complete {
         grid.walk_box(cx, cy, |id, x, y| {
@@ -745,6 +764,11 @@ fn in_bbox(
                 found.push((far(x, y), id));
             }
         });
+    }
+    if found.len() > MAX_CANDIDATES {
+        // (a street is in many cells: once, where it is nearest)
+        found.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.0.total_cmp(&b.0)));
+        found.dedup_by_key(|f| f.1);
     }
     if found.len() > MAX_CANDIDATES {
         found.select_nth_unstable_by(MAX_CANDIDATES, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
