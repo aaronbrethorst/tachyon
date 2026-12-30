@@ -1262,6 +1262,53 @@ fn postcode_is_no_house_under_the_next_town() {
         let p = &v["features"][0]["properties"];
         assert_eq!((p["housenumber"].as_str(), p["city"].as_str()), (number, Some(city)), "{q}: {v}");
     }
+    // a town that shares a word with the street, and a postcode with its country
+    let mut b = Builder::new("at", text::country_langs("at"));
+    for (street, town, next) in [("Wiener Straße", "Wiener Neudorf", "Traiskirchen"), ("Triester Straße", "Wien", "Vösendorf")] {
+        for (city, postcode, first, lat) in [(town, "1230", 901, 48.10), (next, "2331", 1201, 48.099)] {
+            for i in 0..10u32 {
+                b.add(&tachyon::build::Place {
+                    kind: tachyon::build::Kind::House,
+                    street: street.into(),
+                    housenumber: (first + i).to_string(),
+                    city: city.into(),
+                    postcode: postcode.into(),
+                    cc: "at".into(),
+                    lon: if town == "Wien" { 16.3 } else { 16.5 },
+                    lat: lat - f64::from(i) * 0.00005,
+                    ..Default::default()
+                });
+            }
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::House,
+                street: street.into(),
+                housenumber: if first == 1201 { "1230" } else { "900" }.into(),
+                city: city.into(),
+                postcode: postcode.into(),
+                cc: "at".into(),
+                lon: if town == "Wien" { 16.3 } else { 16.5 },
+                lat,
+                ..Default::default()
+            });
+        }
+    }
+    std::fs::create_dir_all(dir.join("at")).unwrap();
+    b.finish(&dir.join("at/at.idx"), "test").unwrap();
+    let w = World::open(&dir.join("at/at.idx")).unwrap();
+    for (q, number, city) in [
+        ("Triester Straße, A-1230 Wien", None, "Wien"),
+        ("Triester Straße, AT-1230 Wien", None, "Wien"),
+        ("A-1230 Wien, Triester Straße", None, "Wien"),
+        ("Wiener Straße, 1230 Wiener Neudorf", None, "Wiener Neudorf"),
+        ("1230 Wiener Neudorf, Wiener Straße", None, "Wiener Neudorf"),
+        ("Wiener Straße 1205, 1230 Wiener Neudorf", Some("1205"), "Traiskirchen"),
+        ("Triester Straße 1205, A-1230 Wien", Some("1205"), "Vösendorf"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let p = &v["features"][0]["properties"];
+        assert_eq!((p["housenumber"].as_str(), p["city"].as_str()), (number, Some(city)), "{q}: {v}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
