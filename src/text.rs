@@ -1627,7 +1627,8 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         let ends_comma = raw_seg.ends_with(',');
         let seg = raw_seg.trim_end_matches([',', ';']);
         let tokens: Vec<&str> = seg.split_whitespace().collect();
-        let at_end = std::ptr::eq(seg.as_bytes().as_ptr_range().end, q.as_bytes().as_ptr_range().end);
+        // (where a postcode is written in two parts, "114 5" is the beginning of one)
+        let at_end = mode != PostcodeMode::Spaced5 && std::ptr::eq(seg.as_bytes().as_ptr_range().end, q.as_bytes().as_ptr_range().end);
         let mut attach_letter = false;
         let mut attach_block = false;
         let mut seg_has_text = false;
@@ -1823,7 +1824,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         }
                         let is_street_tok = s.chars().next().is_some_and(char::is_alphabetic)
                             || is_english_ordinal(s)
-                            || (at_end && !seg_has_text && j + 1 == tail.len() && is_half_street_num(s))
+                            || (at_end && out.text.is_empty() && out.nums.len() == 1 && j + 1 == tail.len() && is_half_street_num(s))
                             || (is_bare_street_num(s)
                                 && tail
                                     .get(j + 1)
@@ -3327,6 +3328,10 @@ mod tests {
         for q in ["12 5b", "350 9810", "Hauptstraße 12 5", "Hauptstraße 12 e 5", "Main St 12, 5", "12-14", "128"] {
             assert!(!parse(q).half_street_num, "{q}");
         }
+        // the letter of a house number stays with it when the street came before the comma
+        assert_eq!(parse("Hauptstraße, 12 e 5").nums, vec![("12e".to_string(), 2), ("5".to_string(), 1)]);
+        // the beginning of a postcode that is written in two parts ("114 55 Stockholm")
+        assert!(!parse_for("114 5", PostcodeMode::Spaced5).half_street_num);
 
         // Prefix street names and European house numbers must never be mistaken for numbered streets
         let p = parse("746 St Marks Ave, Brooklyn");
