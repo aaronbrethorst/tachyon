@@ -1081,6 +1081,65 @@ fn reverse_finds_ew_and_ns_side_arms_within_one_cell() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The town typed is often not the one on the map: a street of Chicago is numbered on through "Hyde Park Township".
+/// When the street in the town asked for lacks the number, the house where the same street goes on comes first, and
+/// that street behind it.
+#[test]
+fn house_on_the_same_street_under_the_next_town() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-next-town", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("us", text::country_langs("us"));
+    let mut add = |street: &str, city: &str, nums: std::ops::Range<u32>, lat: f64| {
+        for (i, n) in nums.step_by(2).enumerate() {
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::House,
+                street: street.into(),
+                housenumber: n.to_string(),
+                city: city.into(),
+                state: "Illinois".into(),
+                cc: "us".into(),
+                lon: -87.6,
+                lat: lat - i as f64 * 0.0002,
+                ..Default::default()
+            });
+        }
+    };
+    // the numbers go on where the next town begins
+    add("South Drexel Avenue", "Chicago", 3901..3941, 41.824);
+    add("South Drexel Avenue", "Hyde Park Township", 3941..3981, 41.819);
+    // the same name 11 km away is another street
+    add("South Paxton Avenue", "Chicago", 3901..3941, 41.824);
+    add("South Paxton Avenue", "Calumet City", 3941..3981, 41.719);
+    // two villages next to each other, each with a street that begins at 1
+    add("Station Road", "Oakham", 1..41, 41.5);
+    add("Station Road", "Ashwell", 1..81, 41.49);
+    b.finish(&dir.join("us.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str, bbox: Option<[f64; 4]>| {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, bbox, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let of = |f: &serde_json::Value| {
+            let p = &f["properties"];
+            let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+            (text("housenumber"), text("city"))
+        };
+        v["features"].as_array().unwrap().iter().map(of).collect::<Vec<_>>()
+    };
+    let (house, street) = (|n: &str, c: &str| (n.to_string(), c.to_string()), |c: &str| (String::new(), c.to_string()));
+    let found = ask("3961 South Drexel Avenue, Chicago", None);
+    assert_eq!(found[..2], [house("3961", "Hyde Park Township"), street("Chicago")]);
+    // the town asked for comes first where it has the number, a house nowhere is made up
+    assert_eq!(ask("3921 South Drexel Avenue, Chicago", None)[0], house("3921", "Chicago"));
+    assert_eq!(ask("3999 South Drexel Avenue, Chicago", None)[0], street("Chicago"));
+    // never outside the box, on a street of the same name elsewhere, or in the next village
+    let box_ = Some([-87.7, 41.8195, -87.5, 41.9]);
+    assert!(ask("3961 South Drexel Avenue, Chicago", box_).iter().all(|h| h.0.is_empty()));
+    assert_eq!(ask("3961 South Paxton Avenue, Chicago", None)[0], street("Chicago"));
+    assert_eq!(ask("61 Station Road, Oakham", None)[0], street("Oakham"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn bbox_only_finds_common_street_without_center() {
     // issue #23: a very common word ("Hauptstrasse", exceeding CAP_BYTES) with only bbox and no
