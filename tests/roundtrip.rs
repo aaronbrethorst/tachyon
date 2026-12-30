@@ -1369,6 +1369,363 @@ fn reverse_layer_address_returns_all_house_numbers_without_pois_or_keep_cap() {
 }
 
 #[test]
+fn american_registers_find_numbered_streets_states_and_postal_towns() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-americas", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // (street, number, postcode, postal town, [state, town]), a few hundred metres apart
+    type Row = (&'static str, &'static str, &'static str, &'static str, &'static str);
+    let us: &[Row] = &[
+        ("AVE C", "7006", "77011", "null", r#"["TX","HOUSTON"]"#),
+        ("AVENUE C", "12", "77587", "null", r#"["TX","SOUTH HOUSTON"]"#),
+        ("Calderwood Highway", "3433", "37801", r#""Maryville""#, r#"["TN",null]"#),
+        ("Garden Circle", "2337", "72104", r#""Malvern""#, r#"["AR",null]"#),
+        ("Main Street", "5", "", "null", r#"["NE","Arlington"]"#),
+        ("Main Street", "5", "", "null", r#"["TX","Arlington"]"#),
+        ("ROAD 4200", "1948", "", "null", r#"["NE","Oak"]"#),
+        ("ROAD 1948", "4200", "", "null", r#"["NE","Oak"]"#),
+        ("ROAD 6480", "411", "", "null", r#"["NM","Farmington"]"#),
+        ("Crystal Drive", "N9602", "", "null", r#"["WI","Village of Harrison"]"#),
+        ("Oakland Drive", "N162W19361", "", "null", r#"["WI","Village of Jackson"]"#),
+        ("M Street Northwest", "428", "", "null", r#"["DC","Washington"]"#),
+        ("Q Street Northwest", "428", "", "null", r#"["DC","Washington"]"#),
+        ("Rhode Island Avenue Northwest", "1426 1/2", "", "null", r#"["DC","Washington"]"#),
+        ("South 8950 West", "3057", "", "null", r#"["UT","Magna"]"#),
+        ("South 2700 West", "3057", "", "null", r#"["UT","Magna"]"#),
+        ("West Jefferson Street", "825", "", "null", r#"["IL","Springfield"]"#),
+        ("West Jefferson Street", "825 303", "", "null", r#"["IL","Springfield"]"#),
+        ("Elizabeth Avenue", "3S 544", "", "null", r#"["IL","Warrenville"]"#),
+    ];
+    let mx: &[Row] = &[
+        ("CALLE 42", "480", "97000", "null", r#"["Yucatán","Mérida"]"#),
+        ("CALLE 480", "42", "97000", "null", r#"["Yucatán","Mérida"]"#),
+        ("CALLE 27-D DIAGONAL", "416", "97143", "null", r#"["Yucatán","Mérida"]"#),
+        ("CALLE 33 DIAGONAL", "416", "97143", "null", r#"["Yucatán","Mérida"]"#),
+        ("CALLE ATUEL", "MZ 114 LOTE 36", "09360", "null", r#"["Ciudad de México","Iztapalapa"]"#),
+        ("CALLE CARACOL", "128", "40880", "null", r#"["Guerrero","Zihuatanejo de Azueta"]"#),
+    ];
+    let co: &[Row] = &[
+        ("KR 7", "15 90", "", "null", r#"["NAR","Ipiales"]"#),
+        ("CL 7", "15 90", "", "null", r#"["NAR","Ipiales"]"#),
+        ("CL 11A", "8 42", "", "null", r#"["NAR","Ipiales"]"#),
+        ("CL 38", "29 CA 12", "", "null", r#"["NAR","Ipiales"]"#),
+        ("CL 38", "29 12", "", "null", r#"["NAR","Ipiales"]"#),
+    ];
+    for (cc, lon0, lat, rows) in [("us", -95.0, 35.0, us), ("mx", -89.6, 20.9, mx), ("co", -77.6, 0.86, co)] {
+        let text: String = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (street, number, pc, postal, levels))| {
+                format!(
+                    "{{\"type\":\"Feature\",\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{},{lat}]}},\"properties\":{{\"country\":\"{}\",\
+                     \"street\":\"{street}\",\"number\":\"{number}\",\"postcode\":\"{pc}\",\"postal_city\":{postal},\"address_levels\":{levels}}}}}\n",
+                    lon0 + i as f64 * 0.02,
+                    cc.to_uppercase()
+                )
+            })
+            .collect();
+        let path = dir.join(format!("{cc}.ndjson"));
+        std::fs::write(&path, text).unwrap();
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        tachyon::register::read_into(&path, cc, &mut b).unwrap();
+        b.finish_registers();
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    for (query, street, number, town, state) in [
+        ("7006 Ave C, Houston, TX", "AVE C", "7006", "HOUSTON", "Texas"),
+        ("3433 Calderwood Hwy, Maryville, TN", "Calderwood Highway", "3433", "Maryville", "Tennessee"),
+        ("2337 Garden Cir, Malvern, AR 72104", "Garden Circle", "2337", "Malvern", "Arkansas"),
+        ("5 Main St, Arlington, TX", "Main Street", "5", "Arlington", "Texas"),
+        ("5 Main St, Arlington, Nebraska", "Main Street", "5", "Arlington", "Nebraska"),
+        ("1948 Road 4200, Oak, NE", "ROAD 4200", "1948", "Oak", "Nebraska"),
+        ("411 Road 6480, Farmington, NM", "ROAD 6480", "411", "Farmington", "New Mexico"),
+        ("N9602 Crystal Dr, Village of Harrison, WI", "Crystal Drive", "N9602", "Village of Harrison", "Wisconsin"),
+        ("N162W19361 Oakland Drive, Jackson, WI", "Oakland Drive", "N162W19361", "Village of Jackson", "Wisconsin"),
+        ("428 M St NW, Washington, DC", "M Street Northwest", "428", "Washington", "District of Columbia"),
+        ("1426 1/2 Rhode Island Ave NW, Washington, DC", "Rhode Island Avenue Northwest", "1426 1/2", "Washington", "District of Columbia"),
+        ("3057 S 8950 W, Magna, UT", "South 8950 West", "3057", "Magna", "Utah"),
+        ("825 303 W Jefferson St, Springfield, IL", "West Jefferson Street", "825 303", "Springfield", "Illinois"),
+        ("825 W Jefferson St, Springfield, IL", "West Jefferson Street", "825", "Springfield", "Illinois"),
+        ("3S 544 Elizabeth Ave, Warrenville, IL", "Elizabeth Avenue", "3S 544", "Warrenville", "Illinois"),
+        ("Calle 42 480, 97000 Mérida", "CALLE 42", "480", "Mérida", "Yucatán"),
+        ("Calle 480 42, Mérida, Yucatán", "CALLE 480", "42", "Mérida", "Yucatán"),
+        ("Calle 27-D Diagonal 416, 97143 Mérida", "CALLE 27-D DIAGONAL", "416", "Mérida", "Yucatán"),
+        ("Calle Atuel Mz. 114 Lt. 36, 09360 Iztapalapa", "CALLE ATUEL", "MZ 114 LOTE 36", "Iztapalapa", "Ciudad de México"),
+        ("C. Caracol 128, 40880 Zihuatanejo de Azueta", "CALLE CARACOL", "128", "Zihuatanejo de Azueta", "Guerrero"),
+        ("Carrera 7 # 15-90, Ipiales, Nariño", "Carrera 7", "15 90", "Ipiales", "Nariño"),
+        ("Cra. 7 #15-90, Ipiales", "Carrera 7", "15 90", "Ipiales", "Nariño"),
+        ("Calle 38 # 29 CA 12, Ipiales", "Calle 38", "29 CA 12", "Ipiales", "Nariño"),
+        ("Calle 11A # 8-42, Ipiales", "Calle 11A", "8 42", "Ipiales", "Nariño"),
+    ] {
+        let hits = w.search(&Query { q: query.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        let got = ["street", "housenumber", "city", "state"].map(|k| p[k].as_str().unwrap_or(""));
+        assert_eq!(got, [street, number, town, state], "{query}");
+    }
+    // while the street is typed, at every key
+    for q in ["3057 S 8", "3057 S 89", "3057 S 895", "3057 S 8950", "3057 S 8950 W", "825 303 W Jeff", "1426 1/2 Rhode"] {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let first = v["features"][0]["properties"]["housenumber"].as_str().unwrap_or_default();
+        assert!(!first.is_empty() && q.starts_with(first), "{q}: {v}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn argentine_streets_get_the_province_and_chilean_zeros_count() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-ar-cl", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let house = |cc: &str, street: &str, number: &str, city: &str, county: &str, state: &str, lon: f64| tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        street: street.into(),
+        housenumber: number.into(),
+        city: city.into(),
+        county: county.into(),
+        state: state.into(),
+        cc: cc.into(),
+        lon,
+        lat: -53.8,
+        ..Default::default()
+    };
+    // one object of Río Grande names the province, the street does not
+    let mut b = Builder::new("ar", text::country_langs("ar"));
+    b.add(&house("ar", "Avenida Belgrano", "10", "Río Grande", "Departamento Río Grande", "Tierra del Fuego", -67.70));
+    b.add(&house("ar", "Cabo Domingo", "748", "Río Grande", "Departamento Río Grande", "", -67.72));
+    b.finish(&dir.join("ar.idx"), "test").unwrap();
+    // 355 and 0355 are two houses, on the two sides of the street's origin
+    let mut b = Builder::new("cl", text::country_langs("cl"));
+    b.add(&house("cl", "Rio Maullin", "355", "Linares", "Linares", "Maule", -71.60));
+    b.add(&house("cl", "Rio Maullin", "0355", "Linares", "Linares", "Maule", -71.61));
+    b.add(&house("cl", "Rio Maullin", "0673", "Linares", "Linares", "Maule", -71.62));
+    b.finish(&dir.join("cl.idx"), "test").unwrap();
+    // the road to Mocoa has the town in another of its names, and is still "Carrera 9" there
+    let mut b = Builder::new("co", text::country_langs("co"));
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "trunk".into(),
+        names: vec!["Carrera 9".into(), "Pasto - Mocoa".into()],
+        city: "Mocoa".into(),
+        state: "Putumayo".into(),
+        cc: "co".into(),
+        lon: -76.64,
+        lat: 1.15,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place { lat: 1.15, ..house("co", "Carrera 9", "9 14", "Mocoa", "", "Putumayo", -76.64) });
+    b.finish(&dir.join("co.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (query, number, state) in [
+        ("Carrera 9 # 9-14, Mocoa, Putumayo", "9 14", "Putumayo"),
+        ("Cabo Domingo 748, Río Grande, Tierra del Fuego", "748", "Tierra del Fuego"),
+        ("Rio Maullin 355, Linares, Maule", "355", "Maule"),
+        ("Rio Maullin 0355, Linares, Maule", "0355", "Maule"),
+        ("Rio Maullin 673, Linares, Maule", "0673", "Maule"),
+    ] {
+        let hits = w.search(&Query { q: query.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        let got = ["housenumber", "state"].map(|k| p[k].as_str().unwrap_or(""));
+        assert_eq!(got, [number, state], "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn oceanian_registers_find_lots_units_and_abbreviated_streets() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-oceania", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // (street, number, postcode, levels), a few hundred metres apart
+    type Row = (&'static str, &'static str, &'static str, &'static str);
+    let au: &[Row] = &[
+        ("HALFREY CIRCUIT", "63", "2903", r#"["ACT","WANNIASSA"]"#),
+        ("HIBISCUS CLOSE", "5", "4078", r#"["QLD","ELLEN GROVE"]"#),
+        ("RECREATION PARADE", "64", "5020", r#"["SA","WEST LAKES SHORE"]"#),
+        ("RAILWAY TERRACE", "12", "5034", r#"["SA","GOODWOOD"]"#),
+        ("BROADWATER BOULEVARD", "53", "6280", r#"["WA","BROADWATER"]"#),
+        ("MARION ROAD", "4", "5037", r#"["SA","NORTH PLYMPTON"]"#),
+        ("MARION ROAD", "LOT 4", "5037", r#"["SA","NORTH PLYMPTON"]"#),
+    ];
+    let nz: &[Row] = &[
+        ("Greystone Place", "4", "", r#"["Ōmokoroa","Ōmokoroa"]"#),
+        ("Greystone Place", "40/4", "", r#"["Ōmokoroa","Ōmokoroa"]"#),
+        ("Cambridge Road", "283A", "", r#"["Hamilton","Hillcrest"]"#),
+        ("Kitchener Street", "18", "", r#"["Auckland","Auckland Central"]"#),
+        ("Kitchener Street", "18", "", r#"["Auckland","Milford"]"#),
+    ];
+    let nc: &[Row] = &[("Rue Jean-Louis LOUPIAS", "2", "", r#"["NOUMEA"]"#)];
+    for (cc, shard, lon0, lat, rows) in [("au", "au", 138.5, -34.9, au), ("nz", "nz", 175.9, -37.7, nz), ("nc", "fr", 166.4, -22.2, nc)] {
+        let text: String = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (street, number, pc, levels))| {
+                format!(
+                    "{{\"type\":\"Feature\",\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{},{lat}]}},\"properties\":{{\"country\":\"{}\",\
+                     \"street\":\"{street}\",\"number\":\"{number}\",\"postcode\":\"{pc}\",\"address_levels\":{levels}}}}}\n",
+                    lon0 + i as f64 * 0.005,
+                    cc.to_uppercase()
+                )
+            })
+            .collect();
+        let path = dir.join(format!("{cc}.ndjson"));
+        std::fs::write(&path, text).unwrap();
+        let mut b = Builder::new(shard, text::country_langs(shard));
+        tachyon::register::read_into(&path, shard, &mut b).unwrap();
+        b.finish_registers();
+        b.finish(&dir.join(format!("{shard}.idx")), "test").unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    for (query, street, number, town) in [
+        ("63 Halfrey Cct, Wanniassa ACT 2903", "Halfrey Circuit", "63", "Wanniassa"),
+        ("5 Hibiscus Cl, Ellen Grove QLD 4078", "Hibiscus Close", "5", "Ellen Grove"),
+        ("64 Recreation Pde, West Lakes Shore SA 5020", "Recreation Parade", "64", "West Lakes Shore"),
+        ("12 Railway Tce, Goodwood SA", "Railway Terrace", "12", "Goodwood"),
+        ("53 Broadwater Bvd, Broadwater WA 6280", "Broadwater Boulevard", "53", "Broadwater"),
+        ("Lot 4 Marion Road, North Plympton SA 5037", "Marion Road", "LOT 4", "North Plympton"),
+        ("4 Marion Road, North Plympton SA 5037", "Marion Road", "4", "North Plympton"),
+        ("40/4 Greystone Place, Ōmokoroa", "Greystone Place", "40/4", "Ōmokoroa"),
+        // (a unit the map does not know is at its house)
+        ("7/4 Greystone Place, Ōmokoroa", "Greystone Place", "4", "Ōmokoroa"),
+        ("4 Greystone Place, Ōmokoroa", "Greystone Place", "4", "Ōmokoroa"),
+        ("283A Cambridge Road, Hillcrest, Hamilton", "Cambridge Road", "283A", "Hamilton"),
+        ("2 Rue Jean-Louis Loupias, Nouméa", "Rue Jean-Louis Loupias", "2", "Nouméa"),
+    ] {
+        let hits = w.search(&Query { q: query.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        let got = ["street", "housenumber", "city"].map(|k| p[k].as_str().unwrap_or(""));
+        assert_eq!(got, [street, number, town], "{query}");
+    }
+    // the same street in two suburbs of a town stays two streets
+    for suburb in ["Auckland Central", "Milford"] {
+        let hits = w.search(&Query { q: format!("18 Kitchener Street, {suburb}, Auckland"), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        assert_eq!((p["housenumber"].as_str(), p["district"].as_str()), (Some("18"), Some(suburb)));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Australia's register names a street's suburb only; the town comes from the map's objects in that suburb.
+#[test]
+fn australian_register_streets_get_the_town_of_their_suburb() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-suburbs", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("au.ndjson");
+    let row = |street: &str, lon: f64, town: &str, pc: &str| {
+        format!(
+            "{{\"type\":\"Feature\",\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{lon},-31.9]}},\"properties\":{{\"country\":\"AU\",\
+             \"street\":\"{street}\",\"number\":\"7\",\"postcode\":\"{pc}\",\"address_levels\":[\"WA\",\"{town}\"]}}}}\n"
+        )
+    };
+    std::fs::write(&path, row("DOYLE STREET", 115.9, "MORLEY", "6062") + &row("DOYLE STREET", 117.9, "MERREDIN", "6415")).unwrap();
+    let mut b = Builder::new("au", text::EN);
+    tachyon::register::read_into(&path, "au", &mut b).unwrap();
+    b.finish_registers();
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 1,
+        kind: Kind::Poi,
+        names: vec!["Morley Library".into()],
+        key: "amenity".into(),
+        value: "library".into(),
+        city: "Perth".into(),
+        district: "Morley".into(),
+        state: "Western Australia".into(),
+        postcode: "6062".into(),
+        cc: "au".into(),
+        lon: 115.905,
+        lat: -31.895,
+        ..Default::default()
+    });
+    b.finish(&dir.join("au.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (query, city, district) in [
+        ("Doyle Street, Perth", "Perth", "Morley"),
+        ("7 Doyle St, Morley WA 6062", "Perth", "Morley"),
+        ("7 Doyle St, Merredin WA 6415", "Merredin", ""),
+    ] {
+        let hits = w.search(&Query { q: query.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        assert_eq!(["city", "district"].map(|k| p[k].as_str().unwrap_or("")), [city, district], "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The map names a local board where New Zealand's register names the town: its objects take the register's town and
+/// are found by both names.
+#[test]
+fn new_zealand_objects_take_the_registers_town() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-boards", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("nz.ndjson");
+    let row = |street: &str, n: u32, lon: f64, lat: f64, levels: &str| {
+        format!(
+            "{{\"type\":\"Feature\",\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{lon},{lat}]}},\"properties\":{{\"country\":\"NZ\",\
+             \"street\":\"{street}\",\"number\":\"{n}\",\"address_levels\":{levels}}}}}\n"
+        )
+    };
+    let rows = [
+        row("Leonard Road", 7, 174.84, -36.91, r#"["Auckland","Mount Wellington"]"#),
+        row("Ngapara Street", 9, 169.38, -45.25, r#"["Alexandra","Alexandra"]"#),
+        row("Ash Street", 5, 174.69, -36.9, r#"["Auckland","Avondale"]"#),
+        row("Avondale Road", 5, 172.69, -43.5, r#"["Christchurch","Avondale"]"#),
+    ];
+    std::fs::write(&path, rows.concat()).unwrap();
+    let mut b = Builder::new("nz", text::EN);
+    tachyon::register::read_into(&path, "nz", &mut b).unwrap();
+    b.finish_registers();
+    for (id, street, city, district, lon, lat) in [
+        (1, "Leonard Road", "Maungakiekie-Tāmaki", "Mount Wellington", 174.841, -36.911),
+        (2, "Ngapara Street", "Vincent Community", "Alexandra", 169.381, -45.251),
+        // (Christchurch has a suburb of that name too)
+        (4, "Ash Street", "Whau", "Avondale", 174.691, -36.901),
+        // (far from the register's suburb the map's town stays)
+        (3, "Leonard Road", "Alexandra", "Mount Wellington", 169.4, -45.3),
+    ] {
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id,
+            kind: Kind::House,
+            street: street.into(),
+            housenumber: "102".into(),
+            city: city.into(),
+            district: district.into(),
+            cc: "nz".into(),
+            lon,
+            lat,
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("nz.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (query, city) in [
+        ("102 Leonard Road, Mount Wellington, Auckland", "Auckland"),
+        ("102 Leonard Road, Mount Wellington, Maungakiekie-Tāmaki", "Auckland"),
+        ("102 Ngapara Street, Alexandra", "Alexandra"),
+        ("102 Ngapara Street, Alexandra, Vincent Community", "Alexandra"),
+        ("102 Leonard Road, Alexandra", "Alexandra"),
+        ("102 Ash Street, Avondale, Whau", "Auckland"),
+    ] {
+        let hits = w.search(&Query { q: query.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        assert_eq!(["housenumber", "city"].map(|k| p[k].as_str().unwrap_or("")), ["102", city], "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn us_register_state_without_a_town_is_not_the_city() {
     // issue #84: Overture's US rows are [state, town] and the town is often null
     let dir = std::env::temp_dir().join(format!("tachyon-test-{}-us-state-no-town", std::process::id()));
@@ -1437,10 +1794,10 @@ fn us_register_state_without_a_town_is_not_the_city() {
     };
     let pair = |city: &str, state: &str| (city.to_string(), state.to_string());
     assert_eq!(at(-78.0739, 35.4306), pair("", "North Carolina"), "the map's state name wins over the code");
-    assert_eq!(at(-78.5, 35.9), pair("", "NC"));
-    assert_eq!(at(-97.5, 32.9), pair("", "TX"), "same street name in another state stays a street of its own");
+    assert_eq!(at(-78.5, 35.9), pair("", "North Carolina"), "a state code is spelled out");
+    assert_eq!(at(-97.5, 32.9), pair("", "Texas"), "same street name in another state stays a street of its own");
     assert_eq!(at(-120.5, 47.4), pair("", "Washington"), "a far road of the same name is not merged into the register's");
-    assert_eq!(at(-77.9928, 35.3849), pair("Goldsboro", ""));
+    assert_eq!(at(-77.9928, 35.3849), pair("Goldsboro", "North Carolina"));
     assert_eq!(at(-77.9, 35.3), pair("Goldsboro", ""), "a lone second level is still the town");
     assert_eq!(at(24.1052, 56.9496), pair("Rīga", ""), "outside the US a lone first level can be the town");
 
@@ -7756,6 +8113,463 @@ fn rural_streets_without_city_or_postcode_do_not_merge_country_wide() {
     );
     let reg_south = rev(-92.5000, 36.8000, None);
     assert_eq!(reg_south["housenumber"].as_str(), Some("14"), "{reg_south}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// In Asia a number with a letter or a label is a house, unless the map knows an object of that name and no such house.
+#[test]
+fn asian_house_numbers_and_objects_named_like_them() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon_asian_numbers_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = |id: u64, kind: Kind, name: &str, street: &str, number: &str, key: &str, value: &str| Place {
+        osm_type: b'N',
+        osm_id: id,
+        kind,
+        names: if name.is_empty() { vec![] } else { vec![name.into()] },
+        street: street.into(),
+        housenumber: number.into(),
+        city: if name == "Mumbai" { String::new() } else { "Mumbai".into() },
+        lon: 72.87 + id as f64 / 1e4,
+        lat: 19.07,
+        importance: if name == "Mumbai" { 0.7 } else { 0.1 },
+        key: key.into(),
+        value: value.into(),
+        cc: "in".into(),
+        ..Default::default()
+    };
+    let mut b = Builder::new("in", 0);
+    b.add(&place(1, Kind::Place, "Mumbai", "", "", "place", "city"));
+    b.add(&place(2, Kind::Street, "Hill Road", "", "", "highway", "residential"));
+    b.add(&place(3, Kind::House, "", "Hill Road", "C-295", "building", "yes"));
+    b.add(&place(4, Kind::Poi, "B10", "", "", "building", "apartments"));
+    b.finish(&dir.join("in.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let first = |q: &str| {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        v["features"][0]["properties"].clone()
+    };
+    assert_eq!(first("C-295 Hill Road, Mumbai")["housenumber"], "C-295");
+    assert_eq!(first("B10, Mumbai")["name"], "B10");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// In Spanish-speaking Central America the number stands behind the street, which often has a number itself.
+#[test]
+fn central_american_numbered_streets() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon_central_american_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = |id: u64, kind: Kind, name: &str, street: &str, number: &str, key: &str, value: &str| Place {
+        osm_type: b'N',
+        osm_id: id,
+        kind,
+        names: if name.is_empty() { vec![] } else { vec![name.into()] },
+        street: street.into(),
+        housenumber: number.into(),
+        city: if name == "San Salvador" { String::new() } else { "San Salvador".into() },
+        postcode: if name == "San Salvador" { String::new() } else { "1103".into() },
+        lon: -89.2 + id as f64 / 1e4,
+        lat: 13.7,
+        importance: if name == "San Salvador" { 0.7 } else { 0.1 },
+        key: key.into(),
+        value: value.into(),
+        cc: "sv".into(),
+        ..Default::default()
+    };
+    let mut b = Builder::new("sv", 0);
+    b.add(&place(1, Kind::Place, "San Salvador", "", "", "place", "city"));
+    b.add(&place(2, Kind::Street, "6a Calle Oriente", "", "", "highway", "residential"));
+    b.add(&place(3, Kind::House, "", "6a Calle Oriente", "3-27", "building", "yes"));
+    b.add(&place(4, Kind::House, "", "6a Calle Oriente", "217", "building", "yes"));
+    b.add(&place(5, Kind::Street, "Calle 17", "", "", "highway", "residential"));
+    b.add(&place(6, Kind::House, "", "Calle 17", "1001", "building", "yes"));
+    b.add(&place(7, Kind::Poi, "Casa 13", "", "", "building", "yes"));
+    b.finish(&dir.join("sv.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let first = |q: &str| {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        v["features"][0]["properties"].clone()
+    };
+    assert_eq!(first("6a Calle Oriente 3-27, 1103 San Salvador")["housenumber"], "3-27");
+    assert_eq!(first("6ª C. Ote. 217, San Salvador")["housenumber"], "217");
+    assert_eq!(first("6a calle oriente 217 san salvador 1103")["housenumber"], "217");
+    assert_eq!(first("Calle 17 #1001, San Salvador")["housenumber"], "1001");
+    assert_eq!(first("Calle 17, San Salvador")["name"], "Calle 17");
+    assert_eq!(first("Casa 13, San Salvador")["name"], "Casa 13");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn african_house_numbers_streets_and_postcodes() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-africa", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let cases = [
+        ("zw", 7201, "Chitungwiza Road", "J132", "", "Chitungwiza", 31.07, -18.01),
+        ("zw", 7202, "Lemon Drive", "12", "", "Ruwa", 31.24, -17.89),
+        ("tz", 7203, "Kisiwani", "MKS/KSN/2012", "33385", "Dar es Salaam", 39.25, -6.77),
+        ("bj", 7204, "Rue 12.275", "181", "", "Cotonou", 2.43, 6.37),
+        ("gh", 7205, "Mallam Kamka Street", "E49/13", "GA-216-2036", "Accra", -0.20, 5.57),
+        ("gh", 7206, "Capybara Street", "12", "GD-110-6313", "Accra", -0.18, 5.65),
+        ("ma", 7207, "Avenue Mohamed Addou", "10", "11030", "Salé", -6.80, 34.03),
+        ("sn", 7208, "Rue de Thiong", "Bâtiment 12", "", "Dakar", -17.44, 14.67),
+    ];
+    for cc in ["zw", "tz", "bj", "gh", "ma", "sn"] {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        for (_, id, street, hn, pc, city, lon, lat) in cases.into_iter().filter(|c| c.0 == cc) {
+            let place = |osm_id, kind| Place {
+                osm_type: b'W',
+                osm_id,
+                kind,
+                city: city.into(),
+                postcode: pc.into(),
+                lon,
+                lat,
+                cc: cc.into(),
+                ..Default::default()
+            };
+            b.add(&Place {
+                names: vec![street.into()],
+                importance: 0.1,
+                key: "highway".into(),
+                value: "residential".into(),
+                ..place(id, Kind::Street)
+            });
+            b.add(&Place {
+                street: street.into(),
+                housenumber: hn.into(),
+                key: "place".into(),
+                value: "house".into(),
+                ..place(id + 1000, Kind::House)
+            });
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+
+    let w = World::open(&dir).unwrap();
+    for (q, want_street, want_hn) in [
+        ("J132 Chitungwiza Road, Chitungwiza", "Chitungwiza Road", "J132"),
+        ("j132 chitungwiza rd, chitungwiza", "Chitungwiza Road", "J132"),
+        ("12 Lemon Dr, Ruwa", "Lemon Drive", "12"),
+        ("MKS/KSN/2012 Kisiwani, 33385 Dar es Salaam", "Kisiwani", "MKS/KSN/2012"),
+        ("181 Rue 12.275, Cotonou", "Rue 12.275", "181"),
+        ("E49/13 Mallam Kamka Street, Accra GA-216-2036", "Mallam Kamka Street", "E49/13"),
+        ("12 Capybara St, Accra GD-110-6313", "Capybara Street", "12"),
+        ("10 Av. Mohamed Addou, 11030 Salé", "Avenue Mohamed Addou", "10"),
+        ("Bâtiment 12 Rue de Thiong, Dakar", "Rue de Thiong", "Bâtiment 12"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some(want_street), "{q}: {v}");
+        assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some(want_hn), "{q}: {v}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reverse_prefers_named_poi_over_same_osm_street_house() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-issue90", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut b = Builder::new("ch", text::country_langs("ch"));
+    b.add(&Place {
+        osm_type: b'W',
+        osm_id: 9001,
+        kind: Kind::Street,
+        names: vec!["Kramgasse".into()],
+        city: "Bern".into(),
+        postcode: "3011".into(),
+        lon: 7.4510,
+        lat: 46.9480,
+        importance: 0.3,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "ch".into(),
+        ..Default::default()
+    });
+    // Single OSM object that is BOTH a named cinema POI and carries addr:street + addr:housenumber
+    b.add(&Place {
+        osm_type: b'N',
+        osm_id: 9002,
+        kind: Kind::Poi,
+        names: vec!["Kellerkino".into()],
+        street: "Kramgasse".into(),
+        housenumber: "26".into(),
+        city: "Bern".into(),
+        postcode: "3011".into(),
+        lon: 7.4512,
+        lat: 46.9481,
+        importance: 0.2,
+        key: "amenity".into(),
+        value: "cinema".into(),
+        cc: "ch".into(),
+        ..Default::default()
+    });
+    b.finish(&dir.join("ch.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let hits = w.reverse(7.4512, 46.9481, 1, 0.5);
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "de")).unwrap();
+    let props = &v["features"][0]["properties"];
+    assert_eq!(props["name"].as_str(), Some("Kellerkino"), "issue #90 limit=1 lost POI name: {v}");
+    assert_eq!(props["street"].as_str(), Some("Kramgasse"), "{v}");
+    assert_eq!(props["housenumber"].as_str(), Some("26"), "{v}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ukrainian_resolution_55_romanization_search() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-issue94", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut b = Builder::new("ua", text::country_langs("ua"));
+    b.add(&Place {
+        osm_type: b'R',
+        osm_id: 9400,
+        kind: Kind::Place,
+        names: vec!["Львів".into(), "Lviv".into()],
+        city: "Львів".into(),
+        lon: 24.0315,
+        lat: 49.8419,
+        importance: 0.7,
+        key: "place".into(),
+        value: "city".into(),
+        cc: "ua".into(),
+        ..Default::default()
+    });
+    for (id, street, hn, lon, lat) in [
+        (9401, "вулиця Городоцька", "100", 24.0012, 49.8391),
+        (9402, "вулиця Личаківська", "100", 24.0510, 49.8422),
+        (9403, "вулиця Гоголівська", "10", 24.0200, 49.8400),
+    ] {
+        b.add(&Place {
+            osm_type: b'W',
+            osm_id: id,
+            kind: Kind::Street,
+            names: vec![street.into()],
+            city: "Львів".into(),
+            lon,
+            lat,
+            importance: 0.2,
+            key: "highway".into(),
+            value: "residential".into(),
+            cc: "ua".into(),
+            ..Default::default()
+        });
+        b.add(&Place {
+            osm_type: b'N',
+            osm_id: id + 100,
+            kind: Kind::House,
+            street: street.into(),
+            housenumber: hn.into(),
+            city: "Львів".into(),
+            lon,
+            lat,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "ua".into(),
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("ua.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    for (q, want_street, want_hn) in [
+        ("Horodotska 100, Lviv", "вулиця Городоцька", "100"),
+        ("Lychakivska 100, Lviv", "вулиця Личаківська", "100"),
+        ("Hoholivska 10, Lviv", "вулиця Гоголівська", "10"),
+        ("Gorodotska 100, Lviv", "вулиця Городоцька", "100"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some(want_street), "{q}: {v}");
+        assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some(want_hn), "{q}: {v}");
+    }
+
+    // Legacy un-rebuilt `ua.idx` (built without `UK` flag so only general `translit` is indexed) alongside another
+    // shard: `World::guess()` and `expand_inner` must still route and resolve positionless Resolution 55 queries.
+    let dir_leg = std::env::temp_dir().join(format!("tachyon-test-{}-issue94-legacy", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir_leg);
+    std::fs::create_dir_all(&dir_leg).unwrap();
+    let mut b_de = Builder::new("de", text::country_langs("de"));
+    b_de.add(&Place {
+        osm_type: b'R',
+        osm_id: 9499,
+        kind: Kind::Place,
+        names: vec!["Berlin".into()],
+        city: "Berlin".into(),
+        lon: 13.4050,
+        lat: 52.5200,
+        importance: 0.9,
+        key: "place".into(),
+        value: "city".into(),
+        cc: "de".into(),
+        ..Default::default()
+    });
+    b_de.finish(&dir_leg.join("de.idx"), "test").unwrap();
+
+    let mut b_leg = Builder::new("ua", 0);
+    b_leg.add(&Place {
+        osm_type: b'W',
+        osm_id: 9411,
+        kind: Kind::Street,
+        names: vec!["вулиця Городоцька".into()],
+        city: "Стрий".into(),
+        lon: 23.8500,
+        lat: 49.2600,
+        importance: 0.2,
+        key: "highway".into(),
+        value: "residential".into(),
+        cc: "ua".into(),
+        ..Default::default()
+    });
+    b_leg.add(&Place {
+        osm_type: b'N',
+        osm_id: 9412,
+        kind: Kind::House,
+        street: "вулиця Городоцька".into(),
+        housenumber: "100".into(),
+        city: "Стрий".into(),
+        lon: 23.8500,
+        lat: 49.2600,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "ua".into(),
+        ..Default::default()
+    });
+    b_leg.finish(&dir_leg.join("ua.idx"), "test").unwrap();
+
+    let w_leg = World::open(&dir_leg).unwrap();
+    for q in ["Horodotska 100", "Horodotska 100, Stryi"] {
+        let hits = w_leg.search(&Query { q: q.into(), limit: 3, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w_leg.photon_json(&hits, "en")).unwrap();
+        assert_eq!(v["features"][0]["properties"]["street"].as_str(), Some("вулиця Городоцька"), "legacy multi-shard {q}: {v}");
+        assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("100"), "legacy multi-shard {q}: {v}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir_leg);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn nl_autocomplete_maastr_and_caribbean_postcodes_work() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-nl-carib", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut b_nl = Builder::new("nl", text::country_langs("nl"));
+    b_nl.add(&Place {
+        osm_type: b'R',
+        osm_id: 9501,
+        kind: Kind::Place,
+        names: vec!["Maastricht".into()],
+        city: "Maastricht".into(),
+        lon: 5.6910,
+        lat: 50.8514,
+        importance: 0.7,
+        key: "place".into(),
+        value: "city".into(),
+        cc: "nl".into(),
+        ..Default::default()
+    });
+    b_nl.add(&Place {
+        osm_type: b'W',
+        osm_id: 9502,
+        kind: Kind::Street,
+        names: vec!["Kalverstraat".into()],
+        city: "Amsterdam".into(),
+        postcode: "1012 NX".into(),
+        lon: 4.8920,
+        lat: 52.3710,
+        importance: 0.3,
+        key: "highway".into(),
+        value: "pedestrian".into(),
+        cc: "nl".into(),
+        ..Default::default()
+    });
+    b_nl.add(&Place {
+        osm_type: b'N',
+        osm_id: 9503,
+        kind: Kind::House,
+        street: "Kalverstraat".into(),
+        housenumber: "10".into(),
+        city: "Amsterdam".into(),
+        postcode: "1012 NX".into(),
+        lon: 4.8921,
+        lat: 52.3711,
+        key: "place".into(),
+        value: "house".into(),
+        cc: "nl".into(),
+        ..Default::default()
+    });
+    b_nl.finish(&dir.join("nl.idx"), "test").unwrap();
+
+    let mut b_ky = Builder::new("ky", text::country_langs("ky"));
+    for (id, pc, lon) in [(9601, "KY1-1601", -81.19), (9602, "KY1-9006", -81.38)] {
+        b_ky.add(&Place {
+            osm_type: b'W',
+            osm_id: id,
+            kind: Kind::Street,
+            names: vec!["Old Robin Road".into()],
+            city: "North Side".into(),
+            postcode: pc.into(),
+            lon,
+            lat: 19.35,
+            importance: 0.2,
+            key: "highway".into(),
+            value: "residential".into(),
+            cc: "ky".into(),
+            ..Default::default()
+        });
+        b_ky.add(&Place {
+            osm_type: b'N',
+            osm_id: id + 100,
+            kind: Kind::House,
+            street: "Old Robin Road".into(),
+            housenumber: "389".into(),
+            city: "North Side".into(),
+            postcode: pc.into(),
+            lon,
+            lat: 19.35,
+            key: "place".into(),
+            value: "house".into(),
+            cc: "ky".into(),
+            ..Default::default()
+        });
+    }
+    b_ky.finish(&dir.join("ky.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let h_nl = w.search(&Query { q: "Maastr".into(), limit: 3, typos: true, ..Default::default() });
+    let v_nl: serde_json::Value = serde_json::from_str(&w.photon_json(&h_nl, "nl")).unwrap();
+    assert_eq!(v_nl["features"][0]["properties"]["name"].as_str(), Some("Maastricht"), "{v_nl}");
+
+    let h_kal = w.search(&Query { q: "Kalverstr. 10, Amsterdam".into(), limit: 3, typos: true, ..Default::default() });
+    let v_kal: serde_json::Value = serde_json::from_str(&w.photon_json(&h_kal, "nl")).unwrap();
+    assert_eq!(v_kal["features"][0]["properties"]["street"].as_str(), Some("Kalverstraat"), "{v_kal}");
+    assert_eq!(v_kal["features"][0]["properties"]["housenumber"].as_str(), Some("10"), "{v_kal}");
+
+    // Caribbean postcode KY1-9006 must disambiguate between identical streets in KY1-1601 vs KY1-9006
+    let h_ky = w.search(&Query { q: "389 Old Robin Road, KY1-9006".into(), limit: 3, typos: true, ..Default::default() });
+    let v_ky: serde_json::Value = serde_json::from_str(&w.photon_json(&h_ky, "en")).unwrap();
+    assert_eq!(v_ky["features"][0]["properties"]["postcode"].as_str(), Some("KY1-9006"), "{v_ky}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

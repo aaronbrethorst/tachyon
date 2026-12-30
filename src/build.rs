@@ -118,7 +118,7 @@ pub struct RegisterAddress<'a> {
     pub postcode: &'a str,
     pub city: &'a str,
     pub district: &'a str,
-    /// keeps streets apart that name no town; empty when the register names one
+    /// keeps streets apart that name no town or no postcode; empty when the register does not name it
     pub state: &'a str,
     pub cc: &'a str,
     pub lon: f64,
@@ -897,12 +897,21 @@ fn number_places<T>(nums: &mut Vec<T>, at: impl Fn(&T) -> (u32, i32, i32), same:
     }
     *nums = kept;
 }
-fn leading(h: &str) -> u32 {
+/// The digits a house number begins with, else `u32::MAX`. In Chile "0355" is not 355 but a house on the other side of
+/// the street's origin (`zeros`), so it stays text.
+fn leading(h: &str, zeros: bool) -> u32 {
+    if zeros && h.starts_with('0') && h.len() > 1 {
+        return u32::MAX;
+    }
     let d: String = h.chars().take_while(|c| c.is_ascii_digit()).collect();
     d.parse().unwrap_or(u32::MAX)
 }
 pub fn norm_num(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+    num_chars(s).collect()
+}
+/// A house number as it is compared: letters and digits only, and not the 號 that only says that it is one ("49之2號" as "49-2").
+pub(crate) fn num_chars(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().filter(|c| c.is_alphanumeric() && !matches!(c, '之' | '號' | '号')).map(crate::asia::ascii_digit).flat_map(char::to_lowercase)
 }
 pub fn street_key_text(name: &str, langs: u64) -> String {
     text::words(name, langs).join(" ")
@@ -923,6 +932,18 @@ struct Numbers {
     last_adm: Option<u32>,
     last_postcode: u32,
     last_street: Option<(u32, u32)>,
+    towns: RegisterTowns,
+}
+
+/// The towns of New Zealand's address register. The map names a local board where people write the town ("Mount
+/// Wellington, Maungakiekie-Tāmaki" is in Auckland), so its objects take the register's town of their suburb. Suburbs
+/// of several towns have the same name (Avondale is in Auckland and in Christchurch): the nearest one is meant.
+#[derive(Default)]
+struct RegisterTowns {
+    /// folded name of a suburb -> its towns and where it is
+    of_suburb: HashMap<String, Vec<(u32, i32, i32)>>,
+    /// (town, suburb) -> the map's names of that town, which find it as well
+    also: BTreeMap<(u32, u32), Vec<u32>>,
 }
 
 impl Numbers {
@@ -938,7 +959,31 @@ impl Numbers {
             last_adm: None,
             last_postcode: 0,
             last_street: None,
+            towns: RegisterTowns::default(),
         }
+    }
+    /// The tuple of an object of the map at (x, y), in the register's town (see `RegisterTowns`).
+    fn map_adm(&mut self, mut k: [u32; 6], x: i32, y: i32) -> u32 {
+        const SUBURB_KM: f64 = 15.0;
+        if self.towns.of_suburb.is_empty() {
+            return self.adm_of(k);
+        }
+        let (city, suburb) = (text::fold(self.strs.get(k[0])), text::fold(self.strs.get(k[1])));
+        let known = self.towns.of_suburb.get(&suburb).map(Vec::as_slice).unwrap_or(&[]);
+        if !known.iter().any(|t| text::fold(self.strs.get(t.0)) == city) {
+            let near = known.iter().map(|&(town, tx, ty)| (km(x, y, tx, ty), town)).filter(|t| t.0 < SUBURB_KM);
+            if let Some((_, town)) = near.min_by(|a, b| a.0.total_cmp(&b.0)) {
+                if text::fold(self.strs.get(town)) == suburb {
+                    k[1] = self.strs.id("");
+                }
+                let also = self.towns.also.entry((town, k[1])).or_default();
+                if !city.is_empty() && !also.contains(&k[0]) {
+                    also.push(k[0]);
+                }
+                k[0] = town;
+            }
+        }
+        self.adm_of(k)
     }
     /// How many of each there are: what a place numbered so far has added.
     fn marks(&self) -> [u32; 4] {
@@ -999,7 +1044,8 @@ impl Numbers {
                 return a;
             }
         }
-        let a = self.adm(&p.city, &p.district, &p.county, &p.state, &p.cc, &p.locality);
+        let k = [&p.city, &p.district, &p.county, &p.state, &p.cc, &p.locality].map(|t| self.strs.id(t));
+        let a = self.map_adm(k, e7(p.lon), e7(p.lat));
         self.last_adm = Some(a);
         a
     }
@@ -1042,7 +1088,8 @@ impl Numbers {
                     4 => 5,
                     _ => continue,
                 };
-                if v.is_empty() || cur[slot] == 0 {
+                // (a translation of the map's town says nothing about the register's)
+                if v.is_empty() || cur[slot] == 0 || (slot == 0 && self.strs.get(cur[0]) != p.city) {
                     continue;
                 }
                 let sid = self.strs.id(v);
@@ -1194,7 +1241,7 @@ struct Remap {
 }
 impl Remap {
     /// Takes the batch's new texts over (what is left of them is empty).
-    fn advance(&mut self, n: &mut Numbers, lb: &mut LocalBatch, marks: [u32; 4]) {
+    fn advance(&mut self, n: &mut Numbers, lb: &mut LocalBatch, marks: [u32; 4], (x, y): (i32, i32)) {
         // (the batch's next texts are looked up soon: their slots are fetched ahead)
         const AHEAD: usize = 12;
         for i in self.strs.len()..marks[0] as usize {
@@ -1211,7 +1258,7 @@ impl Remap {
         }
         for a in &lb.adms[self.adms.len()..marks[2] as usize] {
             let k = a.map(|x| self.strs[x as usize]);
-            self.adms.push(n.adm_of(k));
+            self.adms.push(n.map_adm(k, x, y));
         }
         for &(k, v) in &lb.classes[self.classes.len()..marks[3] as usize] {
             let k = (self.strs[k as usize], self.strs[v as usize]);
@@ -1226,10 +1273,14 @@ impl Remap {
             self.classes.push(c);
         }
     }
-    fn rec(&self, r: &mut Rec) {
+    fn rec(&self, n: &Numbers, r: &mut Rec) {
         let s = |x: u32| self.strs[x as usize];
         r.adm = self.adms[r.adm as usize];
-        r.city = s(r.city);
+        let city = n.adms[r.adm as usize][0];
+        if city != s(r.city) {
+            r.adm_langs.retain(|x| x.0 != 0);
+        }
+        r.city = city;
         r.county = s(r.county);
         r.state = s(r.state);
         r.postcode = s(r.postcode);
@@ -1364,8 +1415,21 @@ impl Builder {
         let state = a.state.trim();
         let (x, y) = (e7(a.lon), e7(a.lat));
         let no_loc = ci.is_empty() && pc.is_empty();
-        // rows without a town are grouped by state (and by distance when they also lack a postcode)
-        let town = if ci.is_empty() { state } else { ci };
+        // rows without a town are grouped by state (and by distance when they also lack a postcode); a town alone
+        // is not enough either ("Main Street, Arlington" is in several states)
+        let in_state;
+        let town = if ci.is_empty() {
+            state
+        } else if pc.is_empty() && !di.is_empty() && ["nz", "tw"].iter().any(|c| a.cc.eq_ignore_ascii_case(c)) {
+            // (Auckland has a Kitchener Street in several of its suburbs, and the register gives no postcode)
+            in_state = format!("{ci}\u{1f}{di}");
+            in_state.as_str()
+        } else if pc.is_empty() && !state.is_empty() {
+            in_state = format!("{ci}\u{1f}{state}");
+            in_state.as_str()
+        } else {
+            ci
+        };
         let cached = self.reg_last.as_ref().and_then(|(ls, lp, lc, lid)| {
             if ls == st && lp == pc && lc == town {
                 if !no_loc {
@@ -1520,6 +1584,9 @@ impl Builder {
         let pending = std::mem::take(&mut self.reg_pending);
         self.reg_map = FxMap::default();
         self.reg_norm = Interner::default();
+        if self.cc == "nz" {
+            self.name_register_towns(&pending);
+        }
         let strs = &self.n.strs;
         for id in pending {
             let d = &mut self.m.drafts[id as usize];
@@ -1535,6 +1602,30 @@ impl Builder {
             d.y = py;
             d.imp = 0.05 + 0.01 * (d.nums.len() as f32).ln_1p().min(5.0);
             self.stats.register_numbers += d.nums.len() as u64;
+        }
+    }
+
+    /// Fills `RegisterTowns` from the streets of the register.
+    fn name_register_towns(&mut self, streets: &[u32]) {
+        // (suburb, town) -> the sum of its addresses' coordinates and their number
+        let mut sums: BTreeMap<(String, u32), (i64, i64, i64)> = BTreeMap::new();
+        for &id in streets {
+            let d = &self.m.drafts[id as usize];
+            let [town, suburb, ..] = self.n.adms[d.adm as usize];
+            if self.n.strs.get(town).is_empty() {
+                continue;
+            }
+            // (a street without a suburb is in the part of the town that has the town's name)
+            let suburb = if self.n.strs.get(suburb).is_empty() { town } else { suburb };
+            let e = sums.entry((text::fold(self.n.strs.get(suburb)), town)).or_default();
+            for n in &d.nums {
+                *e = (e.0 + n.1 as i64, e.1 + n.2 as i64, e.2 + 1);
+            }
+        }
+        for ((suburb, town), (x, y, n)) in sums {
+            if n > 0 {
+                self.n.towns.of_suburb.entry(suburb).or_default().push((town, (x / n) as i32, (y / n) as i32));
+            }
         }
     }
 
@@ -1638,8 +1729,8 @@ impl Builder {
         for item in items {
             match item {
                 Item::Rec(mut r, marks) => {
-                    map.advance(&mut self.n, lb, marks);
-                    map.rec(&mut r);
+                    map.advance(&mut self.n, lb, marks, (r.x, r.y));
+                    map.rec(&self.n, &mut r);
                     self.vote(&r);
                     if r.house.is_some() || r.entry.is_some() {
                         recs.push(r);
@@ -1694,10 +1785,42 @@ impl Builder {
         best.1
     }
 
+    /// Australia's register names only the suburb of a street, the map its town as well ("Doyle Street, Morley" is in
+    /// Perth). What most objects of the map with the same suburb and postcode name as their town is the street's town too.
+    fn name_towns_of_suburbs(&mut self, houses: &[House]) {
+        let empty = self.n.strs.id("");
+        // (suburb or town, postcode) -> (town, suburb) -> objects
+        let mut named: HashMap<(u32, u32), HashMap<(u32, u32), u32>> = HashMap::new();
+        let objects = self.m.drafts.iter().filter(|d| !d.register).map(|d| (d.adm, d.postcode));
+        for (adm, postcode) in objects.chain(houses.iter().map(|h| (h.adm, h.postcode))) {
+            let [city, part, ..] = self.n.adms[adm as usize];
+            if city != empty && postcode != empty {
+                let name = if part != empty { part } else { city };
+                *named.entry((name, postcode)).or_default().entry((city, part)).or_default() += 1;
+            }
+        }
+        for i in 0..self.m.drafts.len() {
+            let d = &self.m.drafts[i];
+            let mut k = self.n.adms[d.adm as usize];
+            if !d.register || k[1] != empty {
+                continue;
+            }
+            let Some(towns) = named.get(&(k[0], d.postcode)) else { continue };
+            let most = towns.iter().map(|(&(city, part), &n)| (n, self.n.strs.get(city), city, part)).max();
+            if let Some((_, _, city, part)) = most.filter(|m| m.3 != empty) {
+                (k[0], k[1]) = (city, part);
+                self.m.drafts[i].adm = self.n.adm_of(k);
+            }
+        }
+    }
+
     fn attach_houses(&mut self) {
         let houses = std::mem::take(&mut self.m.houses);
         let class = self.n.class("highway", "residential");
         let empty = self.n.strs.id("");
+        if self.cc == "au" {
+            self.name_towns_of_suburbs(&houses);
+        }
         // pieces of a street for the houses of one part of the town (suburb or district) that the street's own
         // entry does not name: "Fischerweg 5a, Nofels" where the street is known as "Fischerweg, Feldkirch"
         let mut part_at: HashMap<(u32, u32, u32), u32> = HashMap::new();
@@ -1888,7 +2011,10 @@ impl Builder {
             let (p, f) = (&self.m.drafts[piece as usize], &self.m.drafts[from as usize]);
             let town = |d: &Draft| strs.get(self.n.adms[d.adm as usize][0]).to_lowercase();
             let (p_pc, f_pc) = (strs.get(p.postcode), strs.get(f.postcode));
-            if town(p) != town(f) || (!f.reg_no_pc && !p_pc.is_empty() && !f_pc.is_empty() && p_pc != f_pc) {
+            // (the map names the village of a house in Taiwan where its register names the district, and people write that)
+            let district = |d: &Draft| self.n.adms[d.adm as usize][1];
+            let other_district = self.cc == "tw" && district(f) != empty && district(p) != district(f);
+            if town(p) != town(f) || other_district || (!f.reg_no_pc && !p_pc.is_empty() && !f_pc.is_empty() && p_pc != f_pc) {
                 continue;
             }
             let mut have: HashMap<String, Vec<(i32, i32)>> = HashMap::new();
@@ -1972,6 +2098,31 @@ impl Builder {
         }
     }
 
+    /// Argentina's map data leaves out the province of many streets (all of Río Grande in Tierra del Fuego), and an address
+    /// written with it then has words that nothing matches. The other places of the same town and department know it.
+    fn name_states(&mut self) {
+        if self.cc != "ar" {
+            return;
+        }
+        let mut votes: FxMap<(u32, u32), FxMap<u32, u32>> = FxMap::default();
+        for &[city, _, county, state, _, _] in &self.n.adms {
+            if city != 0 && county != 0 && state != 0 {
+                *votes.entry((city, county)).or_default().entry(state).or_default() += 1;
+            }
+        }
+        for [city, _, county, state, _, _] in &mut self.n.adms {
+            if *state != 0 {
+                continue;
+            }
+            let Some(named) = votes.get(&(*city, *county)) else { continue };
+            // (more than half of them, so that one mistagged object does not decide)
+            let all: u32 = named.values().sum();
+            if let Some((&name, _)) = named.iter().find(|&(_, &n)| 2 * n > all) {
+                *state = name;
+            }
+        }
+    }
+
     pub fn finish(mut self, out: &Path, built: &str) -> io::Result<Stats> {
         if !self.reg_pending.is_empty() {
             self.finish_registers();
@@ -1988,6 +2139,8 @@ impl Builder {
             synonyms.truncate(text::MAX_SYNONYMS);
         }
         let synonyms_ref = &synonyms;
+        self.name_states();
+        let zeros = self.cc == "cl";
         let strs = &self.n.strs;
         let classes = &self.n.classes;
 
@@ -2015,7 +2168,7 @@ impl Builder {
                     type KeyedNum = (u32, String, (u32, i32, i32, u64));
                     for d in part.iter_mut().filter(|d| !d.nums.is_empty()) {
                         let mut keyed: Vec<KeyedNum> =
-                            d.nums.drain(..).map(|n| (leading(strs.get(n.0)), norm_num(strs.get(n.0)), n)).collect();
+                            d.nums.drain(..).map(|n| (leading(strs.get(n.0), zeros), norm_num(strs.get(n.0)), n)).collect();
                         keyed.sort_by(|a, b| (a.0, a.1.len(), &a.1).cmp(&(b.0, b.1.len(), &b.1)));
                         number_places(
                             &mut keyed,
@@ -2072,7 +2225,8 @@ impl Builder {
         let countries = &self.countries;
         let adm_list: Vec<(u32, [u32; 6])> = self.n.adms.iter().enumerate().map(|(i, a)| (i as u32, *a)).collect();
         let adm_langs_ref = &adm_langs;
-        let adm_parts = on_threads(&adm_list, par, |(i, a)| adm_words(*i, a, adm_langs_ref, strs, countries, langs));
+        let also = &self.n.towns.also;
+        let adm_parts = on_threads(&adm_list, par, |(i, a)| adm_words(*i, a, adm_langs_ref, also, strs, countries, langs));
         let adm_items: Vec<&ListWords> = adm_parts.iter().flatten().collect();
         let adm_ids = words.ids(&adm_items.iter().map(|e| (&e.texts[..], &e.hash[..])).collect::<Vec<_>>());
         let class_items: Vec<ListWords> = classes.iter().map(|&(k, v)| class_words_of(strs.get(k), strs.get(v), langs)).collect();
@@ -2400,7 +2554,7 @@ impl Builder {
                     let (mut pn, mut px, mut py) = (0u32, unit(d.x), unit(d.y));
                     for (h, x, y, _) in &d.nums {
                         let h = strs.get(*h);
-                        let lead = leading(h);
+                        let lead = leading(h, zeros);
                         let digits = h.chars().take_while(|c| c.is_ascii_digit()).count();
                         let rest = if lead == u32::MAX { h } else { &h[digits..] };
                         let mut end = rest.len().min(255);
@@ -2943,8 +3097,10 @@ impl Builder {
                 // which one-degree cells of the world the shard has anything in
                 let mut cover = vec![0u8; 360 * 180 / 8];
                 for d in &drafts {
-                    let (x, y) = ((d.x as f64 / 1e7 + 180.0).floor() as i32, (d.y as f64 / 1e7 + 90.0).floor() as i32);
-                    if (0..360).contains(&x) && (0..180).contains(&y) {
+                    let (lon, lat) = (d.x as f64 / 1e7, d.y as f64 / 1e7);
+                    if (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat) {
+                        let x = ((lon + 180.0).floor() as i32).clamp(0, 359);
+                        let y = ((lat + 90.0).floor() as i32).clamp(0, 179);
                         let bit = (y * 360 + x) as usize;
                         cover[bit / 8] |= 1 << (bit % 8);
                     }
@@ -3262,6 +3418,7 @@ fn adm_words(
     adm_i: u32,
     a: &[u32; 6],
     adm_langs: &BTreeMap<(u32, u8, u8), u32>,
+    also: &BTreeMap<(u32, u32), Vec<u32>>,
     strs: &Interner,
     countries: &BTreeMap<String, BTreeMap<String, String>>,
     langs: u64,
@@ -3279,9 +3436,11 @@ fn adm_words(
             far_extra.push(s_id);
         }
     }
+    near_strs.extend(also.get(&(a[0], a[1])).into_iter().flatten());
     for f in near_strs {
         for w in text::words(strs.get(f), langs) {
-            for w in std::iter::once(text::translit(&w)).flatten().chain(std::iter::once(w.clone())) {
+            let uk = (langs & text::UK != 0).then(|| text::translit_uk(&w)).flatten();
+            for w in std::iter::once(text::translit(&w)).flatten().chain(uk).chain(std::iter::once(w.clone())) {
                 let t = local_id(&mut texts, &w);
                 if !near.contains(&t) {
                     near.push(t);
@@ -3297,7 +3456,8 @@ fn adm_words(
     fs.extend(far_extra.into_iter().map(|f| strs.get(f).to_string()));
     for f in &fs {
         for w in text::words(f, langs) {
-            for w in std::iter::once(text::translit(&w)).flatten().chain(std::iter::once(w.clone())) {
+            let uk = (langs & text::UK != 0).then(|| text::translit_uk(&w)).flatten();
+            for w in std::iter::once(text::translit(&w)).flatten().chain(uk).chain(std::iter::once(w.clone())) {
                 let t = local_id(&mut texts, &w);
                 if !far.contains(&t) && !near.contains(&t) && far.len() < 32 {
                     far.push(t);
@@ -3381,6 +3541,14 @@ fn entry_words(d: &Draft, strs: &Interner, langs: u64, synonyms: &[(String, Stri
             let t = id(&mut texts, &t);
             if !nn.contains(&t) {
                 push(t, &mut xx, 24);
+            }
+        }
+        if langs & text::UK != 0 {
+            if let Some(t) = text::translit_uk(&texts[nn[i] as usize]) {
+                let t = id(&mut texts, &t);
+                if !nn.contains(&t) {
+                    push(t, &mut xx, 24);
+                }
             }
         }
     }

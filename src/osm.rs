@@ -793,6 +793,10 @@ fn to_place(cc: &str, tags: &[(&str, &str)], g: OsmGeom, areas: &Areas, langs: &
     } else if street.is_empty() && !housenumber.is_empty() && !locality.is_empty() {
         street = locality.to_string();
     }
+    crate::caribbean::tidy_street(cc, &mut street);
+    if let (Kind::Street, Some(name)) = (kind, names.first_mut()) {
+        crate::caribbean::tidy_street(cc, name);
+    }
     let mut city = if f.city.is_empty() { tag(tags, "addr:city") } else { f.city }.to_string();
     if kind == Kind::Place && name.eq_ignore_ascii_case(&city) {
         city.clear();

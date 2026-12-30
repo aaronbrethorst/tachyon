@@ -154,6 +154,8 @@ struct Shared {
     io_faults: std::sync::atomic::AtomicBool,
     /// concurrent `POST /batch` executions in flight
     batch_active: AtomicUsize,
+    /// HTTP requests currently being dispatched or written (drained cleanly on SIGTERM/SIGINT)
+    in_flight: AtomicUsize,
     /// optional validated `Access-Control-Allow-Origin` value (empty when disabled)
     cors_origin: String,
 }
@@ -162,6 +164,19 @@ struct ConnGuard<'a>(&'a Shared);
 impl Drop for ConnGuard<'_> {
     fn drop(&mut self) {
         self.0.stats.connections.fetch_sub(1, Relaxed);
+    }
+}
+
+struct InFlightGuard<'a>(&'a Shared);
+impl<'a> InFlightGuard<'a> {
+    fn new(sh: &'a Shared) -> Self {
+        sh.in_flight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(sh)
+    }
+}
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -340,15 +355,39 @@ fn parse_country_codes(raw: &str) -> Result<Option<String>, &'static str> {
     Ok((!codes.is_empty()).then(|| codes.join(",")))
 }
 
+/// Validates and normalizes a `lang` parameter: accepts `""`, `"default"`, `"local"`, or any valid
+/// BCP-47/ISO language tag (e.g. `"en"`, `"de"`, `"ja"`, `"es"`, `"zh-Hans"`, `"en-US"`, `"pt_BR"`),
+/// returning the lowercased primary subtag (`""` for default/local) and gracefully falling back when a
+/// shard has no label in that language.
+fn normalize_lang_param(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case("local") {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 35 || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err("invalid lang");
+    }
+    let mut parts = trimmed.split(['-', '_']);
+    let Some(primary) = parts.next() else {
+        return Err("invalid lang");
+    };
+    if !(2..=3).contains(&primary.len()) || !primary.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Err("invalid lang");
+    }
+    let mut subtags = 0usize;
+    for sub in parts {
+        subtags += 1;
+        if subtags > 3 || sub.is_empty() || sub.len() > 8 || !sub.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("invalid lang");
+        }
+    }
+    Ok(primary.to_ascii_lowercase())
+}
+
 /// Extracts a 2-letter primary language code from a Nominatim `accept-language` header or parameter (`de-AT,de;q=0.9` -> `de`).
 fn parse_accept_lang(raw: &str) -> String {
     let first = raw.split([',', ';']).next().unwrap_or("").trim();
-    let base = first.split(['-', '_']).next().unwrap_or("").trim().to_ascii_lowercase();
-    if base.len() == 2 && base.bytes().all(|b| b.is_ascii_lowercase()) {
-        base
-    } else {
-        String::new()
-    }
+    normalize_lang_param(first).unwrap_or_default()
 }
 
 /// Parses a Nominatim `viewbox=x1,y1,x2,y2` into normalized `[west, south, east, north]`.
@@ -436,6 +475,8 @@ struct BatchItem {
     #[serde(default)]
     lang: String,
     bbox: Option<[f64; 4]>,
+    countrycode: Option<String>,
+    countrycodes: Option<String>,
     #[serde(default)]
     layer: Vec<String>,
     #[serde(default)]
@@ -498,8 +539,8 @@ fn bad_params<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> Option<&'static str
         return Some(m);
     }
     if let Some(l) = get("lang") {
-        if !matches!(l, "" | "default" | "local" | "en" | "de" | "fr" | "it") {
-            return Some("unknown lang");
+        if let Err(m) = normalize_lang_param(l) {
+            return Some(m);
         }
     }
     if let Some(g) = get("geometry") {
@@ -647,7 +688,7 @@ fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
     const MAX_BATCH_TIME: Duration = Duration::from_secs(5);
     let st = &sh.stats;
     st.requests.fetch_add(1, Relaxed);
-    let max_concurrent_batches = if sh.workers > 1 { (sh.workers / 2).max(1) } else { usize::MAX };
+    let max_concurrent_batches = (sh.workers / 2).max(1);
     if sh.batch_active.fetch_add(1, std::sync::atomic::Ordering::AcqRel) >= max_concurrent_batches {
         sh.batch_active.fetch_sub(1, std::sync::atomic::Ordering::Release);
         return shed(SHED_DEADLINE, st);
@@ -665,6 +706,43 @@ fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
         st.bad.fetch_add(1, Relaxed);
         return answer(400, "application/json", r#"{"message":"too many batch items (max 100)"}"#.into());
     }
+    // Validate per-item bbox, lang, and countrycode(s) up front so invalid inputs fail with HTTP 400
+    // instead of silently returning unfiltered/unbounded results.
+    let mut item_langs: Vec<String> = Vec::with_capacity(items.len());
+    let mut item_bboxes: Vec<Option<[f64; 4]>> = Vec::with_capacity(items.len());
+    let mut item_countries: Vec<Option<String>> = Vec::with_capacity(items.len());
+    for item in &items {
+        let lang = match normalize_lang_param(&item.lang) {
+            Ok(l) => l,
+            Err(m) => {
+                st.bad.fetch_add(1, Relaxed);
+                return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
+            }
+        };
+        let bbox = match item.bbox {
+            Some(b) => match crate::world::validate_bbox(b) {
+                Ok(v) => Some(v),
+                Err(m) => {
+                    st.bad.fetch_add(1, Relaxed);
+                    return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
+                }
+            },
+            None => None,
+        };
+        let country = match item.countrycodes.as_deref().or(item.countrycode.as_deref()) {
+            Some(raw) => match parse_country_codes(raw) {
+                Ok(cc) => cc,
+                Err(m) => {
+                    st.bad.fetch_add(1, Relaxed);
+                    return answer(400, "application/json", format!(r#"{{"message":"{m}"}}"#));
+                }
+            },
+            None => None,
+        };
+        item_langs.push(lang);
+        item_bboxes.push(bbox);
+        item_countries.push(country);
+    }
     let w = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
     let mut out = String::with_capacity(2 + items.len() * 256);
     out.push('[');
@@ -679,14 +757,16 @@ fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
         let lat = item.lat.filter(|v| v.is_finite() && (-90.0..=90.0).contains(v));
         let tags: Vec<&str> = item.osm_tag.iter().take(MAX_FILTER_ITEMS).map(String::as_str).collect();
         let layers: Vec<&str> = item.layer.iter().take(MAX_FILTER_ITEMS).map(String::as_str).collect();
-        let filter = Filter::parse(&tags, &layers);
+        let mut filter = Filter::parse(&tags, &layers);
+        filter.country = item_countries[idx].clone();
         let active_filter = (!filter.is_empty()).then(|| Arc::new(filter));
         let limit = item.limit.unwrap_or(1).clamp(1, 50);
+        let lang = &item_langs[idx];
         if item.reverse {
             if let (Some(x), Some(y)) = (lon, lat) {
                 let rad = item.radius.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0).clamp(0.01, 5.0);
                 let hits = w.reverse_filtered(x, y, limit, rad, active_filter.as_deref());
-                out.push_str(&w.photon_json(&hits, &item.lang));
+                out.push_str(&w.photon_json(&hits, lang));
             } else {
                 out.push_str(r#"{"features":[],"type":"FeatureCollection"}"#);
             }
@@ -697,7 +777,7 @@ fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
             out.push_str(r#"{"features":[],"type":"FeatureCollection"}"#);
             continue;
         }
-        let bbox = item.bbox.and_then(|b| crate::world::validate_bbox(b).ok());
+        let bbox = item_bboxes[idx];
         let zoom = item.zoom.filter(|z| z.is_finite()).map(|z| z.clamp(0.0, 22.0));
         let ask = if active_filter.is_some() { (limit * 2).max(20) } else { limit };
         let (lon_opt, lat_opt) = match (lon, lat) {
@@ -720,7 +800,7 @@ fn handle_batch(sh: &Shared, body: &[u8]) -> Answer {
             hits.retain(|h| w.keeps(flt, h));
             hits.truncate(limit);
         }
-        out.push_str(&w.photon_json(&hits, &item.lang));
+        out.push_str(&w.photon_json(&hits, lang));
     }
     out.push(']');
     let us = t.elapsed().as_micros() as u64;
@@ -824,7 +904,7 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                     .or_else(|| get("lang").map(parse_accept_lang))
                     .unwrap_or_default()
             } else {
-                get("lang").unwrap_or("").to_string()
+                get("lang").and_then(|l| normalize_lang_param(l).ok()).unwrap_or_default()
             };
             let debug = !is_nominatim && matches!(get("debug"), Some("1" | "true" | "yes"));
             let want_match = !is_nominatim && matches!(get("match"), Some("1" | "true" | "yes"));
@@ -961,7 +1041,7 @@ fn handle(sh: &Shared, target: &str) -> Answer {
                     .or_else(|| get("lang").map(parse_accept_lang))
                     .unwrap_or_default()
             } else {
-                get("lang").unwrap_or("").to_string()
+                get("lang").and_then(|l| normalize_lang_param(l).ok()).unwrap_or_default()
             };
             let w = sh.current.read().unwrap_or_else(|e| e.into_inner()).clone();
             let t = Instant::now();
@@ -1429,6 +1509,9 @@ fn connection(sh: &Shared, stream: TcpStream) {
     let cors_hdr = if cors { format!("Access-Control-Allow-Origin: {}\r\n", sh.cors_origin) } else { String::new() };
     let vary_origin = cors && sh.cors_origin != "*";
     loop {
+        if stop_requested() {
+            return;
+        }
         match rd.read_line_with_deadline(&mut line, MAX_HEAD, IDLE_TIMEOUT, HEADER_TIMEOUT, None) {
             Ok(Some(0)) | Err(_) => return,
             Ok(None) => {
@@ -1557,6 +1640,7 @@ fn connection(sh: &Shared, stream: TcpStream) {
         if !is_post_batch && content_length.is_some_and(|n| n > 0) {
             force_close = true;
         }
+        let _inflight = InFlightGuard::new(sh);
         let a = if method == "GET" || method == "HEAD" {
             dispatch(sh, target)
         } else if is_post_batch {
@@ -1599,7 +1683,7 @@ fn connection(sh: &Shared, stream: TcpStream) {
             };
             Answer { status: 405, ctype: "text/plain", body: "method not allowed".into(), extra: allow.into() }
         };
-        let close = close || force_close;
+        let close = close || force_close || stop_requested();
         let t_write = Instant::now();
         let mut dw = DeadlineWriter::new(&mut out, WRITE_TIMEOUT);
         let written =
@@ -1742,15 +1826,23 @@ fn warm_pending(sh: &Shared, w: &World, which: &[usize], level: u8, budget: &mut
     }
 }
 
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+fn stop_requested() -> bool {
+    STOP_REQUESTED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 #[cfg(unix)]
 extern "C" fn handle_stop(_sig: i32) {
-    // Async-signal-safe immediate exit: tachyon serve holds read-only mmap shards and no writable state,
-    // so PID 1 containers and systemd units stop cleanly on SIGTERM/SIGINT without needing --init.
-    unsafe extern "C" {
-        fn _exit(status: i32) -> !;
+    // First SIGTERM/SIGINT requests a clean drain of in-flight HTTP responses; a second signal exits at once.
+    if STOP_REQUESTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        // SAFETY: `_exit` is async-signal-safe and immediately terminates the process with status 0.
+        unsafe { _exit(0) };
     }
-    // SAFETY: `_exit` is async-signal-safe and immediately terminates the process with status 0.
-    unsafe { _exit(0) };
 }
 
 #[cfg(unix)]
@@ -1760,7 +1852,7 @@ fn install_signal_handlers() {
     unsafe extern "C" {
         fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
     }
-    // SAFETY: `handle_stop` is an async-signal-safe `extern "C"` handler that only calls `_exit(0)`.
+    // SAFETY: `handle_stop` is an async-signal-safe `extern "C"` handler using only an atomic swap and `_exit(0)`.
     unsafe {
         signal(SIGTERM, handle_stop);
         signal(SIGINT, handle_stop);
@@ -1822,6 +1914,7 @@ pub fn run(data: &str, listen: &str, o: &Options) {
         warming_active: AtomicUsize::new(0),
         io_faults: std::sync::atomic::AtomicBool::new(false),
         batch_active: AtomicUsize::new(0),
+        in_flight: AtomicUsize::new(0),
         cors_origin,
     });
     for k in 0..workers + if workers > 0 { io_workers } else { 0 } {
@@ -1942,16 +2035,45 @@ pub fn run(data: &str, listen: &str, o: &Options) {
             std::process::exit(1)
         }
     };
+    let wake_addr = listener.local_addr().ok().map(|local| match local.ip() {
+        std::net::IpAddr::V4(ip) if ip.is_unspecified() => {
+            std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), local.port())
+        }
+        std::net::IpAddr::V6(ip) if ip.is_unspecified() => {
+            std::net::SocketAddr::new(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), local.port())
+        }
+        _ => local,
+    });
+    if let Some(addr) = wake_addr {
+        std::thread::spawn(move || {
+            while !stop_requested() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(200));
+        });
+    }
     eprintln!("tachyon on http://{listen}");
     for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
-        // one thread a connection, a cap on how many
+        if stop_requested() {
+            break;
+        }
+        let Ok(stream) = stream else {
+            if stop_requested() {
+                break;
+            }
+            continue;
+        };
+        if stop_requested() {
+            drop(stream);
+            break;
+        }
+        // one thread a connection, a cap on how many; shed non-blockingly so a stalled client never blocks accept()
         if sh.stats.connections.fetch_add(1, Relaxed) >= MAX_CONNECTIONS {
             sh.stats.connections.fetch_sub(1, Relaxed);
             sh.stats.refused.fetch_add(1, Relaxed);
             let mut s = stream;
-            let _ = s.set_write_timeout(Some(Duration::from_millis(100)));
-            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = s.set_nonblocking(true);
+            let _ = s.write(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             continue;
         }
         let mine = sh.clone();
@@ -1963,6 +2085,13 @@ pub fn run(data: &str, listen: &str, o: &Options) {
             sh.stats.connections.fetch_sub(1, Relaxed);
         }
     }
+    drop(listener);
+    let drain_deadline = Instant::now() + Duration::from_secs(5);
+    while sh.in_flight.load(std::sync::atomic::Ordering::Acquire) > 0 && Instant::now() < drain_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    eprintln!("tachyon: shutdown complete");
+    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -1979,6 +2108,13 @@ mod tests {
         };
         assert!(!check("q=wien&lat=48.2&lon=16.3&lang=de&bbox=16,48,17,49&geometry=false"));
         assert!(!check("q=wien&bbox=16, 48, 17, 49"));
+        assert!(!check("q=suva&bbox=177,-19,-178,-16")); // valid antimeridian crossing bbox
+        assert!(!check("q=tokyo&lang=ja"));
+        assert!(!check("q=madrid&lang=es"));
+        assert!(!check("q=wien&lang=en-US"));
+        assert!(!check("q=beijing&lang=zh-Hans"));
+        assert!(!check("q=wien&lang=default"));
+        assert!(!check("q=wien&lang=local"));
         assert!(check("q=wien&bbox=17,48,16,49"));
         assert!(check("q=wien&bbox=16,49,17,48"));
         assert!(check("q=wien&lat=abc&lon=16"));
@@ -1987,7 +2123,10 @@ mod tests {
         assert!(check("q=wien&lat=91&lon=16"));
         assert!(check("q=wien&lat=48&lon=-181"));
         assert!(check("q=wien&bbox=-181,48,17,49"));
-        assert!(check("q=wien&lang=xx"));
+        assert!(check("q=wien&lang=123"));
+        assert!(check("q=wien&lang=a"));
+        assert!(check("q=wien&lang=en;evil"));
+        assert!(check("q=wien&lang=toolongsubtag"));
         assert!(check("q=wien&geometry=1"));
     }
 
@@ -2177,6 +2316,7 @@ mod tests {
             warming_active: AtomicUsize::new(0),
             io_faults: std::sync::atomic::AtomicBool::new(false),
             batch_active: AtomicUsize::new(0),
+            in_flight: AtomicUsize::new(0),
             cors_origin: String::new(),
         };
 
@@ -2190,6 +2330,129 @@ mod tests {
 
         let ok = handle(&sh, "/reverse?format=jsonv2&lat=48.2083%20&lon=%2016.3725");
         assert_eq!(ok.status, 200, "unexpected error: {}", ok.body);
+
+        // Global BCP-47 lang acceptance on /api & /reverse (no 400 unknown lang!)
+        let ok_ja = handle(&sh, "/api?q=Wien&lang=ja");
+        assert_eq!(ok_ja.status, 200, "unexpected error: {}", ok_ja.body);
+        let ok_enus = handle(&sh, "/api?q=Wien&lang=en-US");
+        assert_eq!(ok_enus.status, 200, "unexpected error: {}", ok_enus.body);
+        let bad_lang = handle(&sh, "/api?q=Wien&lang=123");
+        assert_eq!(bad_lang.status, 400);
+
+        // POST /batch countrycode filtering & strict invalid bbox / lang 400 rejection
+        let batch_cc_match = handle_batch(&sh, br#"[{"q":"Wien","countrycode":"at","lang":"en-US"}]"#);
+        assert_eq!(batch_cc_match.status, 200);
+        assert!(batch_cc_match.body.contains("Wien"), "{}", batch_cc_match.body);
+        let batch_cc_miss = handle_batch(&sh, br#"[{"q":"Wien","countrycodes":"de,ch"}]"#);
+        assert_eq!(batch_cc_miss.status, 200);
+        assert!(!batch_cc_miss.body.contains("Wien"), "{}", batch_cc_miss.body);
+        let batch_bad_bbox = handle_batch(&sh, br#"[{"q":"Wien","bbox":[17.0,48.0,16.0,49.0]}]"#);
+        assert_eq!(batch_bad_bbox.status, 400, "{}", batch_bad_bbox.body);
+        let batch_bad_lang = handle_batch(&sh, br#"[{"q":"Wien","lang":"123"}]"#);
+        assert_eq!(batch_bad_lang.status, 400, "{}", batch_bad_lang.body);
+
+        // Bounded batch concurrency even when workers == 0
+        sh.batch_active.store(1, std::sync::atomic::Ordering::Release);
+        let busy = handle_batch(&sh, br#"[{"q":"Wien"}]"#);
+        assert_eq!(busy.status, 503);
+        sh.batch_active.store(0, std::sync::atomic::Ordering::Release);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antimeridian_cover_bbox_reverse_and_cell_border_nearest() {
+        let dir = std::env::temp_dir().join(format!("tachyon-serve-antimeridian-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = crate::build::Builder::new("fj", crate::text::EN);
+        // Point just west of +180° (179.995, -16.8) and just east of -180° (-179.995, -16.8) -> ~1.06 km apart!
+        b.add(&crate::build::Place {
+            kind: crate::build::Kind::Place,
+            key: "place".into(),
+            value: "village".into(),
+            names: vec!["Taveuni West".into()],
+            cc: "fj".into(),
+            lon: 179.995,
+            lat: -16.8,
+            importance: 0.5,
+            osm_type: b'N',
+            osm_id: 1001,
+            ..Default::default()
+        });
+        b.add(&crate::build::Place {
+            kind: crate::build::Kind::Place,
+            key: "place".into(),
+            value: "village".into(),
+            names: vec!["Taveuni East".into()],
+            cc: "fj".into(),
+            lon: -179.995,
+            lat: -16.8,
+            importance: 0.5,
+            osm_type: b'N',
+            osm_id: 1002,
+            ..Default::default()
+        });
+        // Two places straddling a 0.01° grid cell boundary (16.3700) to verify r==0 never skips the closer adjacent cell:
+        // Query at (16.3699, 48.2050) is ~22 m from Adjacent (16.3701) vs ~550 m from SameCell (16.3625)
+        b.add(&crate::build::Place {
+            kind: crate::build::Kind::Place,
+            key: "place".into(),
+            value: "hamlet".into(),
+            names: vec!["SameCell Far".into()],
+            cc: "fj".into(),
+            lon: 16.3625,
+            lat: 48.2050,
+            importance: 0.4,
+            osm_type: b'N',
+            osm_id: 2001,
+            ..Default::default()
+        });
+        b.add(&crate::build::Place {
+            kind: crate::build::Kind::Place,
+            key: "place".into(),
+            value: "hamlet".into(),
+            names: vec!["Adjacent Near".into()],
+            cc: "fj".into(),
+            lon: 16.3701,
+            lat: 48.2050,
+            importance: 0.4,
+            osm_type: b'N',
+            osm_id: 2002,
+            ..Default::default()
+        });
+        b.finish(&dir.join("fj.idx"), "2026-12-30").unwrap();
+        let world = World::open_keeping(&dir, None).unwrap();
+
+        // 1. Shard::covers wraps across ±180° and accepts exact +180° boundary
+        assert!(world.shards[0].covers(179.995, -16.8));
+        assert!(world.shards[0].covers(180.0, -16.8));
+        assert!(world.shards[0].covers(-179.995, -16.8));
+
+        // 2. Reverse lookup across the antimeridian from 179.998 finds BOTH sides within 2 km!
+        let rev = world.reverse_filtered(179.998, -16.8, 5, 2.0, None);
+        assert_eq!(rev.len(), 2, "expected both sides of antimeridian in reverse lookup, got {}", rev.len());
+
+        // 3. Antimeridian bbox [179.9, -17.0, -179.9, -16.5] matches Taveuni East (-179.995) and West (179.995)
+        let q_anti = Query {
+            q: "Taveuni".into(),
+            lon: None,
+            lat: None,
+            limit: 5,
+            bbox: Some([179.9, -17.0, -179.9, -16.5]),
+            typos: true,
+            zoom: None,
+            filter: None,
+            interpolate: false,
+        };
+        let hits = world.search(&q_anti);
+        assert_eq!(hits.len(), 2, "antimeridian bbox must return both east and west Taveuni villages");
+
+        // 4. Reverse lookup right beside a 0.01° cell edge must NOT stop at r==0 and miss the 22m adjacent-cell neighbor!
+        let border_rev = world.reverse_filtered(16.3699, 48.2050, 1, 2.0, None);
+        assert_eq!(border_rev.len(), 1);
+        let body = world.photon_json(&border_rev, "");
+        assert!(body.contains("Adjacent Near"), "r==0 must not miss closer neighbor in adjacent cell: {body}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
