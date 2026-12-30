@@ -96,13 +96,22 @@ pub fn country_langs(cc: &str) -> u64 {
         "lu" => DE | FR,
         "be" => NL | FR,
         "nl" | "sr" => NL,
-        "fr" | "mc" | "sn" | "ci" | "ml" | "bf" | "ne" | "tg" | "bj" | "cm" | "ga" | "cg" | "cd" | "mg" | "ht" => FR,
-        "gb" | "ie" | "us" | "au" | "nz" | "za" | "in" | "sg" | "ng" | "gh" | "ke" | "jm" | "im" | "gg" | "je" => EN,
+        "fr" | "mc" | "sn" | "ci" | "ml" | "bf" | "ne" | "tg" | "bj" | "ga" | "cg" | "cd" | "mg" | "ht" | "gn" | "cf" | "bi" | "km" => FR,
+        "cm" | "rw" | "mu" | "sc" => EN | FR,
+        "gb" | "ie" | "us" | "au" | "nz" | "za" | "in" | "ng" | "gh" | "ke" | "jm" | "im" | "gg" | "je" | "zw" | "zm" | "tz" | "ug"
+        | "bw" | "na" | "sl" | "lr" | "mw" | "sz" | "ls" | "gm" | "ss" | "et" | "so" | "sh" => EN,
+        "ag" | "ai" | "bb" | "bm" | "bs" | "dm" | "gd" | "gi" | "kn" | "ky" | "lc" | "ms" | "tc" | "tt" | "vc" | "vg" => EN,
+        "bz" => EN | ES,
+        // (streets in English beside those of the country's own language)
+        "bd" | "bt" | "kh" | "lk" | "mm" | "mv" | "np" | "pk" | "cn" | "tw" => EN,
+        // (the island states of the Pacific)
+        "fj" | "pg" | "sb" | "ws" | "to" | "fm" | "mh" | "pw" | "ki" | "nr" | "tv" | "ck" | "nu" | "tk" | "pn" => EN,
+        "vu" => EN | FR,
         "ph" => EN | TL,
         "ca" => EN | FR,
         "es" | "mx" | "ar" | "cl" | "co" | "pe" | "ve" | "ec" | "bo" | "py" | "uy" | "cr" | "pa" | "gt" | "hn" | "ni" | "sv" | "do"
-        | "cu" => ES,
-        "pt" | "br" | "ao" | "mz" => PT,
+        | "cu" | "gq" => ES,
+        "pt" | "br" | "ao" | "mz" | "cv" | "gw" | "st" => PT,
         "it" | "sm" | "va" => IT,
         "pl" => PL,
         "cz" => CS,
@@ -124,9 +133,12 @@ pub fn country_langs(cc: &str) -> u64 {
         "lt" => LT,
         "lv" => LV,
         "ee" => ET,
-        "id" | "my" | "bn" => ID,
+        "id" => ID,
+        "my" | "bn" | "sg" => ID | EN,
         "vn" => VI,
-        "sa" | "ae" | "eg" | "ma" | "dz" | "tn" | "jo" | "lb" | "iq" | "kw" | "qa" | "bh" | "om" | "ye" | "sy" | "ly" | "ps" | "sd" => AR,
+        "sa" | "ae" | "jo" | "lb" | "kw" | "qa" | "bh" | "om" => AR | EN,
+        "eg" | "iq" | "ye" | "sy" | "ly" | "ps" | "sd" => AR,
+        "ma" | "dz" | "tn" | "mr" | "td" | "dj" => AR | FR,
         "il" => HE | AR,
         "uz" => UZ | RU,
         "az" => AZ,
@@ -159,6 +171,8 @@ const HALFWIDTH_KANA: [char; 56] = [
     'め', 'も', 'や', 'ゆ', 'よ', 'ら', 'り', 'る', 'れ', 'ろ', 'わ', 'ん',
 ];
 
+const APOSTROPHES: [char; 6] = ['\'', '`', '\u{2bb}', '\u{2bc}', '\u{2018}', '\u{2019}'];
+
 /// Lower case, accents off, anything but letters and digits a space, single spaces.
 pub fn fold(t: &str) -> String {
     if t.is_ascii() {
@@ -188,6 +202,10 @@ pub fn fold(t: &str) -> String {
         'ł' => out.push('l'),
         'đ' | 'ð' => out.push('d'),
         'ı' => out.push('i'),
+        // (Azerbaijani, which people type as e)
+        'ə' => out.push('e'),
+        // (Taiwan writes both)
+        '臺' => out.push('台'),
         'ħ' => out.push('h'),
         'ŧ' => out.push('t'),
         // Arabic and Persian letters written several ways
@@ -231,8 +249,8 @@ pub fn fold(t: &str) -> String {
         let c = if c.is_ascii_uppercase() { c.to_ascii_lowercase() } else { c };
         if c.is_ascii() {
             put(c, &mut out);
-        } else if (c as u32) < 0x900 {
-            // Latin, Greek, Cyrillic, Hebrew, Arabic: decomposed, the accents and vowel points dropped
+        } else if (c as u32) < 0x900 || matches!(c as u32, 0x1E00..=0x1FFF) {
+            // Latin (Vietnamese too), Greek, Cyrillic, Hebrew, Arabic: decomposed, the accents and vowel points dropped
             for d in std::iter::once(c).nfd() {
                 if !is_combining_mark(d) {
                     put(d, &mut out);
@@ -265,6 +283,7 @@ const ABBR_EN: &[(&str, &str)] = &[
     ("avenue", "ave"),
     ("av", "ave"),
     ("boulevard", "blvd"),
+    ("bvd", "blvd"),
     ("drive", "dr"),
     ("doctor", "dr"),
     ("lane", "ln"),
@@ -290,6 +309,426 @@ pub const DIR_EN: &[(&str, &str)] = &[
     ("sw", "southwest"),
 ];
 
+/// US and Canadian street suffixes and their postal abbreviations (USPS Publication 28, appendix C1), and those of
+/// Australia and New Zealand (AS/NZS 4819: `Cct`, `Cl`, `Pde`, `Tce`), other than those `ABBR_EN` folds. Address registers write either form, so both are looked up beside the literal word.
+fn suffix_alts_en(w: &str) -> &'static [&'static str] {
+    match w {
+        "alley" => &["aly"],
+        "annex" => &["anx"],
+        "bayou" => &["byu"],
+        "beach" => &["bch"],
+        "bend" => &["bnd"],
+        "bluff" => &["blf"],
+        "bottom" => &["btm"],
+        "branch" => &["br"],
+        "bridge" => &["brg"],
+        "brook" => &["brk"],
+        "bypass" => &["byp"],
+        "canyon" => &["cyn"],
+        "cape" => &["cpe"],
+        "causeway" => &["cswy"],
+        "center" => &["ctr"],
+        "circle" => &["cir"],
+        "circuit" => &["cct"],
+        "cliffs" => &["clfs"],
+        "close" => &["cl"],
+        "corner" => &["cor"],
+        "corners" => &["cors"],
+        "course" => &["crse"],
+        "cove" => &["cv"],
+        "creek" => &["crk"],
+        "crescent" => &["cres"],
+        "crossing" => &["xing"],
+        "crossroad" => &["xrd"],
+        "dale" => &["dl"],
+        "esplanade" => &["esp"],
+        "estate" => &["est"],
+        "estates" => &["ests"],
+        "expressway" => &["expy"],
+        "extension" => &["ext"],
+        "falls" => &["fls"],
+        "ferry" => &["fry"],
+        "field" => &["fld"],
+        "fields" => &["flds"],
+        "flats" => &["flts"],
+        "ford" => &["frd"],
+        "forest" => &["frst"],
+        "forge" => &["frg"],
+        "fork" => &["frk"],
+        "forks" => &["frks"],
+        "fort" => &["ft"],
+        "freeway" => &["fwy"],
+        "garden" => &["gdn"],
+        "gardens" => &["gdns"],
+        "gateway" => &["gtwy"],
+        "glen" => &["gln"],
+        "green" => &["grn"],
+        "grove" => &["grv", "gr"],
+        "harbor" => &["hbr"],
+        "haven" => &["hvn"],
+        "heights" => &["hts"],
+        "hill" => &["hl"],
+        "hills" => &["hls"],
+        "hollow" => &["holw"],
+        "inlet" => &["inlt"],
+        "islands" => &["iss"],
+        "junction" => &["jct"],
+        "knoll" => &["knl"],
+        "knolls" => &["knls"],
+        "lake" => &["lk"],
+        "lakes" => &["lks"],
+        "landing" => &["lndg"],
+        "light" => &["lgt"],
+        "lock" => &["lck"],
+        "lodge" => &["ldg"],
+        "manor" => &["mnr"],
+        "meadow" => &["mdw"],
+        "meadows" => &["mdws"],
+        "mills" => &["mls"],
+        "mission" => &["msn"],
+        "motorway" => &["mtwy"],
+        "mountain" => &["mtn"],
+        "neck" => &["nck"],
+        "orchard" => &["orch"],
+        "overpass" => &["opas"],
+        "parade" => &["pde"],
+        "parkway" => &["pkwy", "pky", "pwy"],
+        "pine" => &["pne"],
+        "pines" => &["pnes"],
+        "plain" => &["pln"],
+        "plains" => &["plns"],
+        "plaza" => &["plz"],
+        "point" => &["pt"],
+        "points" => &["pts"],
+        "port" => &["prt"],
+        "ranch" => &["rnch"],
+        "rapids" => &["rpds"],
+        "ridge" => &["rdg"],
+        "ridges" => &["rdgs"],
+        "river" => &["riv"],
+        "route" => &["rte", "rt"],
+        "shoal" => &["shl"],
+        "shoals" => &["shls"],
+        "shore" => &["shr"],
+        "shores" => &["shrs"],
+        "skyway" => &["skwy"],
+        "spring" => &["spg"],
+        "springs" => &["spgs"],
+        "stream" => &["strm"],
+        "summit" => &["smt"],
+        "terrace" => &["ter", "terr", "tce"],
+        "throughway" => &["trwy"],
+        "trace" => &["trce"],
+        "track" => &["trak"],
+        "trafficway" => &["trfy"],
+        "trail" => &["trl"],
+        "tunnel" => &["tunl"],
+        "turnpike" => &["tpke"],
+        "underpass" => &["upas"],
+        "valley" => &["vly"],
+        "view" => &["vw"],
+        "views" => &["vws"],
+        "village" => &["vlg"],
+        "vista" => &["vis"],
+        "wells" => &["wls"],
+        "promenade" => &["prom"],
+        "quay" => &["qy"],
+        "aly" => &["alley"],
+        "anx" => &["annex"],
+        "byu" => &["bayou"],
+        "bch" => &["beach"],
+        "bnd" => &["bend"],
+        "blf" => &["bluff"],
+        "btm" => &["bottom"],
+        "br" => &["branch"],
+        "brg" => &["bridge"],
+        "brk" => &["brook"],
+        "byp" => &["bypass"],
+        "cyn" => &["canyon"],
+        "cpe" => &["cape"],
+        "cswy" => &["causeway"],
+        "ctr" => &["center"],
+        "cir" => &["circle"],
+        "clfs" => &["cliffs"],
+        "cor" => &["corner"],
+        "cors" => &["corners"],
+        "crse" => &["course"],
+        "cv" => &["cove"],
+        "crk" => &["creek"],
+        "cres" => &["crescent"],
+        "xing" => &["crossing"],
+        "xrd" => &["crossroad"],
+        "dl" => &["dale"],
+        "est" => &["estate"],
+        "ests" => &["estates"],
+        "expy" => &["expressway"],
+        "ext" => &["extension"],
+        "fls" => &["falls"],
+        "fry" => &["ferry"],
+        "fld" => &["field"],
+        "flds" => &["fields"],
+        "flts" => &["flats"],
+        "frd" => &["ford"],
+        "frst" => &["forest"],
+        "frg" => &["forge"],
+        "frk" => &["fork"],
+        "frks" => &["forks"],
+        "ft" => &["fort"],
+        "fwy" => &["freeway"],
+        "gdn" => &["garden"],
+        "gdns" => &["gardens"],
+        "gtwy" => &["gateway"],
+        "gln" => &["glen"],
+        "grn" => &["green"],
+        "grv" => &["grove"],
+        "hbr" => &["harbor"],
+        "hvn" => &["haven"],
+        "hts" => &["heights"],
+        "hl" => &["hill"],
+        "hls" => &["hills"],
+        "holw" => &["hollow"],
+        "inlt" => &["inlet"],
+        "iss" => &["islands"],
+        "jct" => &["junction"],
+        "knl" => &["knoll"],
+        "knls" => &["knolls"],
+        "lk" => &["lake"],
+        "lks" => &["lakes"],
+        "lndg" => &["landing"],
+        "lgt" => &["light"],
+        "lck" => &["lock"],
+        "ldg" => &["lodge"],
+        "mnr" => &["manor"],
+        "mdw" => &["meadow"],
+        "mdws" => &["meadows"],
+        "mls" => &["mills"],
+        "msn" => &["mission"],
+        "mtwy" => &["motorway"],
+        "mtn" => &["mountain"],
+        "nck" => &["neck"],
+        "orch" => &["orchard"],
+        "opas" => &["overpass"],
+        "pkwy" => &["parkway"],
+        "pky" => &["parkway"],
+        "pne" => &["pine"],
+        "pnes" => &["pines"],
+        "pln" => &["plain"],
+        "plns" => &["plains"],
+        "plz" => &["plaza"],
+        "pt" => &["point"],
+        "pts" => &["points"],
+        "prt" => &["port"],
+        "rnch" => &["ranch"],
+        "rpds" => &["rapids"],
+        "rdg" => &["ridge"],
+        "rdgs" => &["ridges"],
+        "riv" => &["river"],
+        "rte" => &["route"],
+        "rt" => &["route"],
+        "shl" => &["shoal"],
+        "shls" => &["shoals"],
+        "shr" => &["shore"],
+        "shrs" => &["shores"],
+        "skwy" => &["skyway"],
+        "spg" => &["spring"],
+        "spgs" => &["springs"],
+        "strm" => &["stream"],
+        "smt" => &["summit"],
+        "ter" => &["terrace"],
+        "terr" => &["terrace"],
+        "trwy" => &["throughway"],
+        "trce" => &["trace"],
+        "trak" => &["track"],
+        "trfy" => &["trafficway"],
+        "trl" => &["trail"],
+        "tunl" => &["tunnel"],
+        "tpke" => &["turnpike"],
+        "upas" => &["underpass"],
+        "vly" => &["valley"],
+        "vw" => &["view"],
+        "vws" => &["views"],
+        "vlg" => &["village"],
+        "vis" => &["vista"],
+        "wls" => &["wells"],
+        "cct" => &["circuit"],
+        "cl" => &["close"],
+        "esp" => &["esplanade"],
+        "gr" => &["grove"],
+        "pde" => &["parade"],
+        "prom" => &["promenade"],
+        "pwy" => &["parkway"],
+        "qy" => &["quay"],
+        "tce" => &["terrace"],
+        _ => &[],
+    }
+}
+
+/// Street types, titles and directions that Latin American registers and maps write in full or abbreviated ("C."
+/// and "Calle", Colombian "KR" and "Carrera", "Cel." and "Coronel"), looked up beside the literal word.
+fn name_alts_es(w: &str) -> &'static [&'static str] {
+    match w {
+        "cll" => &["calle"],
+        "calle" => &["cll", "clle"],
+        "clle" => &["calle"],
+        "c" => &["calle"],
+        "kr" => &["carrera"],
+        "carrera" => &["kr", "kra", "krr"],
+        "kra" => &["carrera"],
+        "cr" => &["carrera"],
+        "krr" => &["carrera"],
+        "carr" => &["carretera"],
+        "carretera" => &["carr"],
+        "cda" => &["cerrada"],
+        "cerrada" => &["cda"],
+        "priv" => &["privada"],
+        "privada" => &["priv"],
+        "and" => &["andador"],
+        "prol" => &["prolongacion"],
+        "prolongacion" => &["prol", "prolg"],
+        "prolg" => &["prolongacion"],
+        "calz" => &["calzada"],
+        "calzada" => &["calz"],
+        "blvd" => &["boulevard", "bulevar"],
+        "boulevard" => &["blvd", "bv", "bvar", "bulevar"],
+        "bulevar" => &["blvd", "blvr", "bv", "bvar", "boulevard"],
+        "blvr" => &["bulevar", "boulevard"],
+        "bv" => &["bulevar", "boulevard"],
+        "bvar" => &["bulevar", "boulevard"],
+        "circ" => &["circuito"],
+        "circuito" => &["circ", "cto"],
+        "cto" => &["circuito"],
+        "ret" => &["retorno"],
+        "cjon" => &["callejon"],
+        "callejon" => &["cjon", "cllon"],
+        "cllon" => &["callejon"],
+        "jr" => &["jiron"],
+        "jiron" => &["jr"],
+        "psj" => &["pasaje"],
+        "pasaje" => &["psj", "pj"],
+        "pj" => &["pasaje"],
+        "col" => &["colonia"],
+        "colonia" => &["col"],
+        "fracc" => &["fraccionamiento"],
+        "fraccionamiento" => &["fracc"],
+        "ote" => &["oriente"],
+        "oriente" => &["ote"],
+        "pte" => &["poniente", "presidente"],
+        "poniente" => &["pte"],
+        "presidente" => &["pte", "pres"],
+        "pres" => &["presidente"],
+        "cno" => &["camino"],
+        "camino" => &["cno"],
+        "nte" => &["norte"],
+        "norte" => &["nte"],
+        "cnel" => &["coronel"],
+        "coronel" => &["cnel"],
+        "tte" => &["teniente"],
+        "teniente" => &["tte"],
+        "cap" => &["capitan"],
+        "capitan" => &["cap"],
+        "sgto" => &["sargento"],
+        "sargento" => &["sgto"],
+        "cmte" => &["comandante"],
+        "comandante" => &["cmte", "cte"],
+        "cte" => &["comandante"],
+        "alte" => &["almirante"],
+        "almirante" => &["alte"],
+        "gob" => &["gobernador"],
+        "gobernador" => &["gob"],
+        "ing" => &["ingeniero"],
+        "ingeniero" => &["ing"],
+        "lic" => &["licenciado"],
+        "licenciado" => &["lic"],
+        "prof" => &["profesor"],
+        "profesor" => &["prof"],
+        "pbro" => &["presbitero"],
+        "presbitero" => &["pbro"],
+        "mons" => &["monsenor"],
+        "monsenor" => &["mons"],
+        "sto" => &["santo"],
+        "santo" => &["sto"],
+        "hnos" => &["hermanos"],
+        "hermanos" => &["hnos"],
+        "vda" => &["vereda"],
+        "vereda" => &["vda"],
+        "tr" => &["transversal"],
+        "trv" => &["transversal"],
+        "transversal" => &["trv", "trans"],
+        "trans" => &["transversal"],
+        _ => &[],
+    }
+}
+
+fn name_alts_pt(w: &str) -> &'static [&'static str] {
+    match w {
+        "trv" => &["travessa"],
+        "travessa" => &["trv"],
+        "tr" => &["travessa"],
+        "est" => &["estrada"],
+        "cel" => &["coronel"],
+        "coronel" => &["cel"],
+        "gen" => &["general"],
+        "general" => &["gen", "gal"],
+        "gal" => &["general"],
+        "cap" => &["capitao"],
+        "capitao" => &["cap"],
+        "ten" => &["tenente"],
+        "tenente" => &["ten"],
+        "sgt" => &["sargento"],
+        "sargento" => &["sgt"],
+        "prof" => &["professor"],
+        "professor" => &["prof"],
+        "profa" => &["professora"],
+        "professora" => &["profa"],
+        "eng" => &["engenheiro"],
+        "engenheiro" => &["eng"],
+        "pres" => &["presidente"],
+        "presidente" => &["pres"],
+        "sen" => &["senador"],
+        "senador" => &["sen"],
+        "dep" => &["deputado"],
+        "deputado" => &["dep"],
+        "ver" => &["vereador"],
+        "vereador" => &["ver"],
+        "pe" => &["padre"],
+        "padre" => &["pe"],
+        "mal" => &["marechal"],
+        "marechal" => &["mal"],
+        "alm" => &["almirante"],
+        "almirante" => &["alm"],
+        "gov" => &["governador"],
+        "governador" => &["gov"],
+        "visc" => &["visconde"],
+        "visconde" => &["visc"],
+        "jd" => &["jardim"],
+        "jardim" => &["jd"],
+        "pq" => &["parque"],
+        "parque" => &["pq"],
+        "vl" => &["vila"],
+        "vila" => &["vl"],
+        "qd" => &["quadra"],
+        "quadra" => &["qd"],
+        "lt" => &["lote"],
+        "cons" => &["conselheiro"],
+        "conselheiro" => &["cons"],
+        "des" => &["desembargador"],
+        "desembargador" => &["des"],
+        "com" => &["comendador"],
+        "st" => &["santo"],
+        "sto" => &["santo"],
+        "santo" => &["sto"],
+        _ => &[],
+    }
+}
+
+/// A word that says which part of a street is meant ("north", "nw", "sur", "oriente"), in `langs`.
+pub fn is_direction(w: &str, langs: u64) -> bool {
+    (langs & EN != 0 && DIR_EN.iter().any(|&(short, long)| w == short || w == long))
+        || (langs & ES != 0
+            && matches!(w, "norte" | "nte" | "sur" | "este" | "oeste" | "oriente" | "ote" | "poniente" | "pte" | "bis" | "diagonal"))
+        || (langs & PT != 0 && matches!(w, "norte" | "sul" | "leste" | "oeste"))
+}
+
 pub fn directional_alt(w: &str, langs: u64) -> Option<&'static str> {
     directional_alts(w, langs).first().copied()
 }
@@ -297,6 +736,20 @@ pub fn directional_alt(w: &str, langs: u64) -> Option<&'static str> {
 pub fn directional_alts(w: &str, langs: u64) -> &'static [&'static str] {
     if langs == 0 || w.len() > 14 {
         return &[];
+    }
+    // (before English: "Spg 61" is a simpang of Brunei, not a spring)
+    if langs & ID != 0 {
+        match w {
+            "jl" | "jln" => return &["jalan"],
+            "jalan" => return &["jl"],
+            "gg" => return &["gang"],
+            "gang" => return &["gg"],
+            "lrg" | "lor" => return &["lorong"],
+            "lorong" => return &["lrg", "lor"],
+            "spg" => return &["simpang"],
+            "simpang" => return &["spg"],
+            _ => {}
+        }
     }
     if langs & EN != 0 && w.len() <= 9 {
         match w {
@@ -319,19 +772,26 @@ pub fn directional_alts(w: &str, langs: u64) -> &'static [&'static str] {
             _ => {}
         }
     }
-    // Countries where OSM itself mixes abbreviated ("Jl.", "g.") and full ("Jalan", "gatvė") street types:
-    // expand bidirectionally at query time so both forms match on existing shards without rebuilding.
-    if langs & ID != 0 {
-        match w {
-            "jl" | "jln" => return &["jalan"],
-            "jalan" => return &["jl"],
-            "gg" => return &["gang"],
-            "gang" => return &["gg"],
-            "lrg" => return &["lorong"],
-            "lorong" => return &["lrg"],
-            _ => {}
+    if langs & EN != 0 {
+        let alts = suffix_alts_en(w);
+        if !alts.is_empty() {
+            return alts;
         }
     }
+    if langs & ES != 0 {
+        let alts = name_alts_es(w);
+        if !alts.is_empty() {
+            return alts;
+        }
+    }
+    if langs & PT != 0 {
+        let alts = name_alts_pt(w);
+        if !alts.is_empty() {
+            return alts;
+        }
+    }
+    // Countries where OSM itself mixes abbreviated ("Jl.", "g.") and full ("Jalan", "gatvė") street types:
+    // expand bidirectionally at query time so both forms match on existing shards without rebuilding.
     if langs & LT != 0 {
         match w {
             "g" => return &["gatve"],
@@ -622,7 +1082,7 @@ const ABBR_HU: &[(&str, &str)] =
 const ABBR_EL: &[(&str, &str)] = &[("λεωφ", "λεωφοροσ"), ("πλ", "πλατεια"), ("οδ", "οδοσ"), ("παρ", "παροδοσ"), ("leof", "leoforos")];
 const ABBR_SV: &[(&str, &str)] = &[("gt", "gatan"), ("vg", "vagen"), ("pl", "platsen"), ("gr", "grand")];
 const ABBR_NO: &[(&str, &str)] = &[("gt", "gata"), ("vn", "veien"), ("pl", "plass")];
-const ABBR_DA: &[(&str, &str)] = &[("gd", "gade"), ("blvd", "boulevard"), ("pl", "plads")];
+const ABBR_DA: &[(&str, &str)] = &[("gd", "gade"), ("blvd", "boulevard"), ("pl", "plads"), ("aqquserna", "aqq"), ("aqqusernga", "aqq")];
 const ABBR_FI: &[(&str, &str)] = &[("kt", "katu"), ("pk", "polku"), ("kj", "kuja"), ("rn", "ranta")];
 const ABBR_LT: &[(&str, &str)] = &[("aik", "aikste"), ("skg", "skersgatvis")];
 const ABBR_LV: &[(&str, &str)] =
@@ -702,6 +1162,10 @@ fn canon_inner(w: &str, langs: u64, expand_short: bool) -> String {
             }
             return umlaut(w);
         }
+        // "Kalverstr" is "Kalverstraat" (only when not a live autocomplete prefix such as "Maastr" -> "Maastricht")
+        if expand_short && langs & NL != 0 && w.len() > 5 && w.ends_with("str") {
+            return format!("{w}aat");
+        }
     }
     w.to_string()
 }
@@ -710,7 +1174,13 @@ fn canon_inner(w: &str, langs: u64, expand_short: bool) -> String {
 /// `str -> strasse`) in `langs`, returns its canonical expanded form. Used on live prefix tokens so abbreviations
 /// remain searchable alongside literal prefix matches.
 pub fn short_abbr_expansion(w: &str, langs: u64) -> Option<String> {
-    if langs == 0 || w.len() > 12 {
+    if langs == 0 {
+        return None;
+    }
+    if langs & NL != 0 && w.len() > 5 && w.len() <= 32 && w.ends_with("str") {
+        return Some(format!("{w}aat"));
+    }
+    if w.len() > 12 {
         return None;
     }
     let mut hit: Option<&'static str> = None;
@@ -765,6 +1235,10 @@ fn normalize_cyrillic_hyphen_abbr(t: &str) -> String {
             "пр-т" => Some("проспект"),
             "б-р" => Some("бульвар"),
             "пр-д" => Some("проезд"),
+            // Kazakh and Mongolian
+            "к-сі" => Some("көшесі"),
+            "д-лы" => Some("даңғылы"),
+            "гдж" => Some("гудамж"),
             _ => None,
         };
         if let Some(r) = repl {
@@ -784,10 +1258,20 @@ pub fn words(t: &str, langs: u64) -> Vec<String> {
 /// Like `words`, optionally keeping the last word unexpanded across short->long abbreviation rules
 /// (`preserve_last_short`) so live autocomplete prefixes (`7000 Ch` -> `Chur`) are not rewritten into street types.
 pub fn words_query(t: &str, langs: u64, preserve_last_short: bool) -> Vec<String> {
+    // (the turned comma of Uzbek is a part of the letter: "koʻchasi", which people write "ko'chasi")
+    let joined;
+    let t = if langs & UZ != 0 && t.contains(APOSTROPHES) {
+        joined = t.replace(APOSTROPHES, "");
+        joined.as_str()
+    } else {
+        t
+    };
     // (full-width digits, dashes between digits, and Japanese block numbers written in kanji)
     let folded = if t.is_ascii() {
         fold(t)
-    } else if langs & (RU | UK | KK | BG) != 0 && t.contains('-') {
+    } else if (langs & (RU | UK | KK | BG) != 0 && t.contains('-'))
+        || (t.contains(['г', 'Г']) && (t.contains("гдж") || t.to_lowercase().contains("гдж")))
+    {
         fold(&normalize_numbers(&normalize_cyrillic_hyphen_abbr(t)))
     } else {
         fold(&normalize_numbers(t))
@@ -859,6 +1343,9 @@ pub struct Parsed {
     /// `text` as a potential English numbered street, leaving it ambiguous with `<housenumber> <street_type>`
     /// during live autocomplete (#80)
     pub ambiguous_leading_num: bool,
+    /// Australia, New Zealand: the house number of `nums` that was written with a unit, and the two as written ("4",
+    /// "40/4"), because many of these units have a point of their own on the map
+    pub unit: Option<(String, String)>,
 }
 
 const KANJI_DIGITS: &str = "〇一二三四五六七八九";
@@ -885,16 +1372,16 @@ pub fn normalize_numbers(q: &str) -> String {
         .chars()
         .map(|c| match c as u32 {
             0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
-            _ => c,
+            _ => crate::asia::ascii_digit(c),
         })
         .collect();
-    // kanji numerals before 丁目, 番地, 番 or 号
+    // kanji numerals before 丁目, 番地, 番, 号, 条 or 段
     let mut i = 0;
     let mut out: Vec<char> = Vec::with_capacity(chars.len());
     while i < chars.len() {
         let limit = (i + 4).min(chars.len());
         let j = (i..limit).find(|&k| !(KANJI_DIGITS.contains(chars[k]) || chars[k] == '十')).unwrap_or(limit);
-        if j > i && j - i <= 3 && j < chars.len() && matches!(chars[j], '丁' | '番' | '号') {
+        if j > i && j - i <= 3 && j < chars.len() && matches!(chars[j], '丁' | '番' | '号' | '条' | '段') {
             if let Some(n) = kanji_number(&chars[i..j]) {
                 out.extend(n.to_string().chars());
                 i = j;
@@ -985,7 +1472,7 @@ fn uk_postcode(t: &str, next: Option<&str>) -> Option<(String, bool)> {
 /// (excluding PostNL's unused `SA`, `SD`, `SS`). Gated to NL shards by `parse_for` so four-digit postcodes or
 /// house numbers followed by two-letter words (`3100 St Pölten`, `1010 Am Graben`, `1234 NE Main St`) in other
 /// countries are never eaten.
-fn nl_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
+pub(crate) fn nl_postcode(t: &str, raw_next: Option<&str>) -> Option<(String, bool)> {
     fn valid_pair(p: &[u8]) -> bool {
         p.len() == 2
             && p[0].is_ascii_alphabetic()
@@ -1037,10 +1524,48 @@ pub enum PostcodeMode {
     Es,
     /// Former Yugoslavia (houses without a number: `bb`, `бб`)
     Bb,
+    /// Mexico (houses numbered by block and lot: `MZ 114 LOTE 36`)
+    Mx,
+    /// Colombia (`# 15-90`: the crossing street and the metres from it, `# 27 CA 14`)
+    Co,
+    /// United States (grid numbers `N162W19361`, half numbers `1426 1/2`, lettered streets `428 M St NW`)
+    Us,
+    /// Argentina (postcodes that begin with the province's letter: `B1650`, `C1408AAZ`)
+    Ar,
+    /// Bolivia, Guyana, Peru, Venezuela (lettered and labelled house numbers: `F-12`, `MZ 37`, `Lote 7`, `Bloque 01`)
+    Andes,
+    /// Ecuador (as `Andes`, and the numbers of Quito written apart: `E12 203`, `E8 - 126`)
+    Ec,
+    /// South and West Asia (streets named by a number, lettered and labelled house numbers: `asia::roles`)
+    Asia,
+    /// China, Japan, Taiwan (addresses without spaces: `asia::split_joined`)
+    Han,
+    /// The Caribbean, Greenland, Puerto Rico (lettered house numbers before or behind the street, postcodes of the islands)
+    Caribbean,
+    /// France and its overseas territories, Monaco, Haiti (`2 bis`, `17 ter`)
+    Fr,
+    /// Spanish-speaking Central America and Caribbean (`6a Calle 3-27`, `Calle 17 #1001`: the house number stands last)
+    Central,
+    /// Africa (house numbers `J132`, `MKS/KSN/2012`, streets `Rue 12.275`, Ghana's postcodes `GA-216-2036`). Not South
+    /// Africa, where `R55` is a road, nor Eswatini, whose postcodes are `H100`.
+    Africa,
 }
 
 impl PostcodeMode {
-    pub const COUNT: usize = 11;
+    pub const COUNT: usize = 23;
+
+    /// The rules for a query in the shard of `cc`. Puerto Rico is in the shard of the United States, Aruba and Curaçao in
+    /// that of the Netherlands.
+    #[inline]
+    pub fn of(cc: &str, q: &str) -> Self {
+        if cc == "us" && crate::caribbean::is_puerto_rico(q) {
+            return Self::Caribbean;
+        }
+        if cc == "nl" && crate::caribbean::is_dutch_caribbean(q) {
+            return Self::Caribbean;
+        }
+        Self::from_cc(cc)
+    }
 
     #[inline]
     pub fn from_cc(cc: &str) -> Self {
@@ -1049,12 +1574,31 @@ impl PostcodeMode {
             "ie" => Self::Ie,
             "pl" => Self::Pl,
             "cz" | "sk" | "se" | "gr" => Self::Spaced5,
-            "au" | "nz" => Self::UnitSlash,
+            "au" | "nz" | "fj" => Self::UnitSlash,
             "bg" => Self::Bg,
             "mt" => Self::Mt,
             "tr" => Self::Tr,
             "es" => Self::Es,
+            "mx" => Self::Mx,
+            "co" => Self::Co,
+            "us" => Self::Us,
+            "ar" => Self::Ar,
+            "bo" | "gy" | "pe" | "ve" => Self::Andes,
+            "ec" => Self::Ec,
             "ba" | "hr" | "me" | "mk" | "rs" => Self::Bb,
+            "ae" | "af" | "am" | "az" | "bd" | "bh" | "bn" | "id" | "in" | "iq" | "ir" | "jo" | "kh" | "kw" | "la" | "lb" | "lk" | "mm"
+            | "mv" | "my" | "np" | "om" | "ph" | "pk" | "ps" | "qa" | "sa" | "sg" | "sy" | "th" | "uz" | "vn" | "ye" => Self::Asia,
+            "cn" | "jp" | "tw" => Self::Han,
+            "ag" | "ai" | "bb" | "bm" | "bs" | "bz" | "dm" | "gd" | "gl" | "jm" | "kn" | "ky" | "lc" | "ms" | "tc" | "tt" | "vc" | "vg" => {
+                Self::Caribbean
+            }
+            "fr" | "ht" | "mc" => Self::Fr,
+            "cr" | "cu" | "do" | "gt" | "hn" | "ni" | "pa" | "sv" => Self::Central,
+            "ao" | "bf" | "bi" | "bj" | "bw" | "cd" | "cf" | "cg" | "ci" | "cm" | "cv" | "dj" | "dz" | "eg" | "er" | "et" | "ga" | "gh"
+            | "gm" | "gn" | "gq" | "gw" | "ke" | "km" | "lr" | "ls" | "ly" | "ma" | "mg" | "ml" | "mr" | "mu" | "mw" | "mz" | "na"
+            | "ne" | "ng" | "rw" | "sc" | "sd" | "sl" | "sn" | "so" | "ss" | "st" | "td" | "tg" | "tn" | "tz" | "ug" | "zm" | "zw" => {
+                Self::Africa
+            }
             _ => Self::Default,
         }
     }
@@ -1261,8 +1805,333 @@ pub fn is_no_number(q: &str) -> bool {
 /// Whether a number of `Parsed::nums` without leading digits is a house number ("ev148", "бл19", "block4", "e13")
 /// and not a postcode shape ("mlh9064", "ec3r7lp").
 pub fn is_text_house_number(q: &str) -> bool {
-    let labelled = ["ev", "бл", "block"].iter().any(|l| q.strip_prefix(l).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit())));
-    labelled || is_lettered_num(q) || is_no_number(q)
+    let labelled = ["ev", "бл", "block", "mz"]
+        .iter()
+        .chain(ANDEAN_LABELS)
+        .any(|l| q.strip_prefix(l).is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit())));
+    // ("MZ: RR-1")
+    let lettered_block = q.strip_prefix("mz").is_some_and(|d| d.len() <= 4 && d.ends_with(|c: char| c.is_ascii_digit()));
+    let block_lot = q.starts_with("mz") && q.contains("lote");
+    labelled || lettered_block || block_lot || is_lettered_num(q) || is_block_house(q) || is_no_number(q) || is_grid_num(q)
+}
+
+/// Whether a number of `Parsed::nums` without leading digits is a house number in the country `cc`. In Africa it is one
+/// that begins with a letter ("j132", "mkskns2012", "e4913", "bâtiment12"), unless it is a postcode of Ghana ("ga2162036").
+pub fn is_house_number_in(q: &str, cc: &str) -> bool {
+    is_text_house_number(q) || (PostcodeMode::from_cc(cc) == PostcodeMode::Africa && is_african_num(q))
+}
+
+fn is_african_num(q: &str) -> bool {
+    let gh_postcode = q.is_ascii() && matches!(q.len(), 9 | 10) && q.bytes().skip(2).all(|b| b.is_ascii_digit());
+    let ascii_code = q.is_ascii()
+        && q.len() <= 16
+        && q.starts_with(|c: char| c.is_ascii_alphabetic())
+        && q.bytes().any(|b| b.is_ascii_digit())
+        && !gh_postcode;
+    ascii_code || q.strip_prefix("bâtiment").is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()) && d.len() <= 8)
+}
+
+/// Whether `t` is a code of several parts: "MKS/KSN/2012", "B-H-S-52", "MNY/BWN", not "Covid-19".
+fn is_code_of_parts(t: &str) -> bool {
+    t.contains('/') || t.matches(['-', ':']).count() > 1
+}
+
+/// Words before a house number in Africa.
+const AFRICAN_LABELS: &[&str] = &[
+    "plot",
+    "shop",
+    "unit",
+    "villa",
+    "loja",
+    "stand",
+    "porte",
+    "chalet",
+    "cottage",
+    "immeuble",
+    "bâtiment",
+    "batiment",
+    "flat",
+    "block",
+    "blok",
+    "bloc",
+    "bloco",
+    "house",
+    "room",
+];
+
+/// Labels that also end the name of an object or a street ("Police Barracks House 4", "Makeni Villa"): a house number only
+/// before the street.
+fn is_part_label(t: &str) -> bool {
+    let word = t.trim_end_matches(|c: char| !c.is_alphabetic()).to_lowercase();
+    matches!(word.as_str(), "block" | "blok" | "bloc" | "bloco" | "house" | "room" | "villa")
+}
+
+/// The house number that `t` is in Africa, normalised: "J132", "IP48", "E49/13", "MKS/KSN/2012". Four letters or more
+/// before the digits are a name ("Area25").
+fn african_num(t: &str) -> Option<String> {
+    let code = t.starts_with(|c: char| c.is_ascii_alphabetic())
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'/' | b':' | b'.' | b'_'));
+    let letters = t.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let norm = crate::build::norm_num(t);
+    (code && (letters <= 3 || is_code_of_parts(t)) && is_african_num(&norm)).then_some(norm)
+}
+
+/// Whether a code after `t` names a road ("Road M4", "Route N1", "Estrada N2").
+fn is_road_word(t: &str) -> bool {
+    matches!(
+        fold(t).as_str(),
+        "road"
+            | "rd"
+            | "highway"
+            | "street"
+            | "rue"
+            | "route"
+            | "rte"
+            | "autoroute"
+            | "nationale"
+            | "rua"
+            | "estrada"
+            | "avenue"
+            | "avenida"
+    )
+}
+
+/// Whether `t` is the number of a street of Cotonou ("Rue 12.275"): its district, then the street.
+fn is_dotted_street_number(t: &str) -> bool {
+    t.split_once('.')
+        .is_some_and(|(a, b)| (1..=2).contains(&a.len()) && b.len() == 3 && a.bytes().chain(b.bytes()).all(|b| b.is_ascii_digit()))
+}
+
+/// A postcode of Ghana's digital addresses ("GA-216-2036", "E3-0905-0471").
+fn is_gh_postcode(t: &str) -> bool {
+    let mut parts = t.split('-');
+    let digits = |p: Option<&str>, len: std::ops::RangeInclusive<usize>| {
+        p.is_some_and(|p| len.contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let region =
+        parts.next().is_some_and(|p| p.len() == 2 && p.as_bytes()[0].is_ascii_alphabetic() && p.as_bytes()[1].is_ascii_alphanumeric());
+    region && digits(parts.next(), 3..=4) && digits(parts.next(), 4..=4) && parts.next().is_none()
+}
+
+/// An Argentine postcode since 1998: the letter of the province, the old four digits and often three letters for the block.
+fn is_ar_postcode(t: &str) -> bool {
+    let b = t.as_bytes();
+    matches!(b.len(), 5 | 8)
+        && b[0].is_ascii_alphabetic()
+        && b[1..5].iter().all(u8::is_ascii_digit)
+        && b[5..].iter().all(u8::is_ascii_alphabetic)
+}
+
+/// A house number that begins with a letter ("N36-04", "Oe5-551", "F-12", "C41"), normalised.
+fn andean_num(t: &str) -> Option<String> {
+    let norm = crate::build::norm_num(t);
+    let plain = t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '\'' | 'ñ' | 'Ñ'));
+    (plain && (is_lettered_num(&norm) || is_grid_num(&norm) || (t.contains('-') && is_block_house(&norm)))).then_some(norm)
+}
+
+/// A Peruvian block and the house in it, with a letter behind or with the block Ñ ("C-1B", "H-10A", "Ñ-13"), normalised.
+fn is_block_house(q: &str) -> bool {
+    let Some(rest) = q.strip_prefix(|c: char| c.is_ascii_alphabetic() || c == 'ñ') else { return false };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let letter = &rest[digits..];
+    (1..=3).contains(&digits)
+        && letter.len() <= 1
+        && letter.bytes().all(|b| b.is_ascii_alphabetic())
+        && (letter.len() == 1 || q.starts_with('ñ'))
+}
+
+/// What stands in for a house number between Venezuela and Bolivia: a block, a lot, a building, a floor, a kilometre.
+const ANDEAN_LABELS: &[&str] = &[
+    "lote", "lot", "lt", "local", "km", "casa", "bloque", "edificio", "piso", "oficina", "galpon", "galpón", "bodega", "manzana",
+    "parcela", "sector", "nivel", "aula",
+];
+
+/// A lettered or labelled house number from the first of `tokens` on ("N36-04", "N 24-275", "MZ 37", "MZ: RR-1", "Bloque 01",
+/// "km180"), as the shard stores it, and how many tokens it takes. A label other than the block counts only where the
+/// address has no number yet (`first`). Only `quito` joins "E8 - 126" and "E12 203": in Peru "Asentamiento E8 76" is a street.
+fn andean_house_number(tokens: &[&str], first: bool, quito: bool) -> Option<(String, usize)> {
+    let token = |i: usize| tokens.get(i).map(|t| t.trim_matches(|c: char| !c.is_alphanumeric()));
+    let digits = |n: &str, max: usize| (1..=max).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit());
+    let t = token(0)?;
+    let norm = crate::build::norm_num(t);
+    let label = if norm == "mza" { "mz" } else { norm.as_str() };
+    if label == "mz" || (first && ANDEAN_LABELS.contains(&label)) {
+        let raw = token(1)?;
+        let value = crate::build::norm_num(raw);
+        let block = label == "mz" && value.len() <= 4 && value.is_ascii() && value.ends_with(|c: char| c.is_ascii_digit());
+        // ("Transversal Parcela 5-6 39" is a street and its number)
+        let whole = digits(&value, 5) && (label != "parcela" || !raw.contains('-'));
+        return (block || whole).then(|| (format!("{label}{value}"), 2));
+    }
+    // ("km180", "lote001")
+    let glued = |l: &str| norm.strip_prefix(l).is_some_and(|d| digits(d, 4));
+    if first && (glued("mz") || ANDEAN_LABELS.iter().any(|l| glued(l))) {
+        return Some((norm, 1));
+    }
+    // ("N 24-275" is written apart as often as together)
+    if is_en_cardinal_dir(t) && t.len() == 1 || t.eq_ignore_ascii_case("oe") {
+        if let Some(n) = token(1).filter(|n| n.contains('-') && n.starts_with(|c: char| c.is_ascii_digit())) {
+            return andean_num(&format!("{t}{n}")).map(|n| (n, 2));
+        }
+    }
+    let number = andean_num(t)?;
+    // (the cross street, then the distance from it)
+    if quito && is_quito_cross_street(&number) {
+        let taken = if token(1) == Some("") { 3 } else { 2 };
+        if let Some(n) = token(taken - 1).filter(|n| digits(n, 3)) {
+            return Some((format!("{number}{n}"), taken));
+        }
+    }
+    Some((number, 1))
+}
+
+/// "E12", "N17", "Oe5": a numbered cross street of Quito, normalised.
+fn is_quito_cross_street(n: &str) -> bool {
+    let d = n.strip_prefix("oe").or_else(|| n.strip_prefix(['n', 's', 'e']));
+    d.is_some_and(|d| (1..=2).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `t` is the number of a street ("Calle 4-2 39", "Calle S-1 312"): it follows the kind of street, and the house
+/// number comes after it.
+fn is_andean_street_number(prev: Option<&str>, t: &str, next: Option<&str>) -> bool {
+    let kind = prev.is_some_and(|p| {
+        let p = p.trim_end_matches('.').to_ascii_lowercase();
+        matches!(p.as_str(), "calle" | "c" | "cl" | "carrera" | "cra" | "avenida" | "ave" | "av" | "transversal" | "vereda" | "parcela")
+    });
+    let hyphenated = t.split_once('-').is_some_and(|(a, b)| {
+        let part = |p: &str| (1..=2).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric());
+        part(a) && part(b) && b.bytes().all(|b| b.is_ascii_digit())
+    });
+    kind && hyphenated
+        && next.is_some_and(|n| n.len() <= 6 && n.split('-').all(|p| (1..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit())))
+}
+
+/// A rural house number of the American Midwest, normalised: its direction and distance from the origin of the county's
+/// grid ("n9602", "w55n779").
+fn is_grid_num(q: &str) -> bool {
+    // (Quito writes west and east as "Oe" and "Ea")
+    if let Some(d) = q.strip_prefix("oe").or_else(|| q.strip_prefix("ea")) {
+        return (1..=6).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit());
+    }
+    let b = q.as_bytes();
+    let part = |b: &[u8]| {
+        let digits = b.iter().skip(1).take_while(|c| c.is_ascii_digit()).count();
+        (matches!(b.first(), Some(b'n' | b's' | b'e' | b'w')) && digits >= 1).then_some(digits + 1)
+    };
+    let Some(first) = part(b) else { return false };
+    if first == b.len() {
+        return (4..=7).contains(&first);
+    }
+    part(&b[first..]).is_some_and(|second| first + second == b.len() && b.len() <= 12)
+}
+
+/// The start of every "SN,L42" of a Mexican query: a house without a number and what tells it from the next one.
+fn sn_with_more(q: &str) -> impl Iterator<Item = usize> + '_ {
+    let b = q.as_bytes();
+    (1..b.len().saturating_sub(3)).filter(move |&i| {
+        b[i - 1] == b' ' && b[i].eq_ignore_ascii_case(&b's') && b[i + 1].eq_ignore_ascii_case(&b'n') && b[i + 2] == b',' && b[i + 3] > b' '
+    })
+}
+fn has_sn_with_more(q: &str) -> bool {
+    sn_with_more(q).next().is_some()
+}
+/// "SN,L42" as one word, "SN-L42".
+fn join_sn(q: &str) -> String {
+    let at: Vec<usize> = sn_with_more(q).map(|i| i + 2).collect();
+    q.char_indices().map(|(i, c)| if at.contains(&i) { '-' } else { c }).collect()
+}
+/// Whether a number of a Mexican query is a house without a number that something else names ("snl42").
+pub fn is_mx_sn(q: &str) -> bool {
+    q.len() > 2 && q.starts_with("sn")
+}
+
+/// A Mexican block and lot in place of a house number, from the first of `tokens` on ("MZ 114 LOTE 36", "Mza. 5A Lt. 16",
+/// "MZ29 LOTE 14 B", "LOTE 4"), in the form of `mx_lot_key`, and how many tokens it takes.
+fn mx_block_lot(tokens: &[&str]) -> Option<(String, usize)> {
+    let word = |i: usize| tokens.get(i).map(|t| crate::build::norm_num(t));
+    let is_value = |v: &str| v.len() <= 5 && (v.starts_with(|c: char| c.is_ascii_digit()) || v.len() == 1);
+    // (a letter with a full stop is one of a name: "Lote 5 Gustavo A. Madero")
+    let letter = |i: usize| tokens.get(i).is_some_and(|t| t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic());
+    let mut out = String::new();
+    let mut at = 0;
+    let (mz, lote) = (("mz", &["manzana", "mza", "mz"][..]), ("lote", &["lote", "lte", "lt"][..]));
+    // (some towns write the lot first, "LOTE 17 MZA 2")
+    for (label, forms) in [mz, lote, mz] {
+        if at > 0 && label == "mz" && out.starts_with("mz") {
+            break;
+        }
+        let Some(w) = word(at) else { break };
+        let glued = |f: &&&str| w.strip_prefix(**f).is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()) && is_value(v));
+        if forms.contains(&w.as_str()) {
+            let Some(value) = word(at + 1).filter(|v| is_value(v)) else { continue };
+            out.push_str(label);
+            out.push_str(&value);
+            at += 2;
+        } else if let Some(f) = forms.iter().find(glued) {
+            out.push_str(label);
+            out.push_str(&w[f.len()..]);
+            at += 1;
+        } else {
+            continue;
+        }
+        let suffix = word(at).filter(|w| match label {
+            "lote" => w == "bis" || (letter(at) && !matches!(w.as_str(), "e" | "o" | "y")),
+            _ => letter(at) && word(at + 1).is_some_and(|l| l.starts_with('l')),
+        });
+        if let Some(suffix) = suffix {
+            out.push_str(&suffix);
+            at += 1;
+        }
+    }
+    // (a block alone is no address, and "Cerrada Lote 4 54" is the house 54 of a street called "Lote 4")
+    let named = !out.contains("mz") && at + 1 == tokens.len() && word(at).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+    (out.contains("lote") && !named).then_some((out, at))
+}
+
+/// A Mexican block and lot as the register writes it ("MZA 2 LOTE 6", "MANZANA 5 LT 3"), in one form ("mz2lote6").
+pub fn mx_lot_key(number: &str) -> String {
+    let digit = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+    let mut key = crate::build::norm_num(number);
+    if let Some(rest) = key.strip_prefix("manzana").or_else(|| key.strip_prefix("mza").filter(|r| digit(r))) {
+        key = format!("mz{rest}");
+    }
+    for (short, label) in [("lte", "lote"), ("lt", "lote"), ("manzana", "mz"), ("mza", "mz")] {
+        if let Some(i) = key.find(short).filter(|i| digit(&key[i + short.len()..])) {
+            key.replace_range(i..i + short.len(), label);
+        }
+    }
+    key
+}
+
+/// A Colombian house number after its `#` ("# 15-90", "#9 BIS-71", "# 27 CA 14"), normalised, with
+/// the digits of its first part and how many tokens it takes. Without this, the parts after a label would be words and numbers of their own.
+fn co_number(tokens: &[&str]) -> Option<(String, usize, usize)> {
+    const LABELS: &[&str] = &["bis", "ca", "casa", "mz", "lt", "in", "int", "ap", "bl", "to", "lc", "cnt", "n", "s", "e", "o", "w"];
+    let mut at = usize::from(*tokens.first()? == "#");
+    let digit = |w: &str| w.starts_with(|c: char| c.is_ascii_digit());
+    let word = |i: usize| tokens.get(i).map(|t| crate::build::norm_num(t));
+    let mut out = word(at).filter(|w| digit(w))?;
+    let first = tokens[at].trim_start_matches('#');
+    let lead = first.bytes().take_while(u8::is_ascii_digit).count();
+    let mut whole = first.contains('-');
+    at += 1;
+    while let Some(w) = word(at) {
+        let label = LABELS
+            .iter()
+            .any(|l| w.strip_prefix(l).is_some_and(|r| if r.is_empty() { word(at + 1).is_some_and(|n| digit(&n)) } else { digit(r) }));
+        if label {
+            out.push_str(&w);
+            at += 1;
+            whole = digit(w.trim_start_matches(|c: char| c.is_alphabetic()));
+        } else if !whole && digit(&w) {
+            out.push_str(&w);
+            at += 1;
+            whole = true;
+        } else {
+            break;
+        }
+    }
+    Some((out, lead, at))
 }
 
 /// Whether `t` before `next` is the number that names a Turkish street ("52-2. Sokak", "1151/2. Sokak", "10 Cadde").
@@ -1470,7 +2339,7 @@ fn strip_num_prefix(raw: &str) -> Option<&str> {
     }
     let rest = if let Some(r) = raw[1..].strip_prefix('°').or_else(|| raw[1..].strip_prefix('º')) {
         r
-    } else if matches!(b[1], b'r' | b'R' | b'o' | b'O') && b.get(2) == Some(&b'.') {
+    } else if matches!(b[1], b'r' | b'R' | b'o' | b'O') && matches!(b.get(2), Some(b'.' | b':')) {
         &raw[3..]
     } else {
         return None;
@@ -1526,13 +2395,14 @@ fn is_standalone_num_prefix(raw: &str, seg_has_text: bool) -> bool {
         || clean.eq_ignore_ascii_case("nr.")
         || clean.eq_ignore_ascii_case("nr")
         || clean.eq_ignore_ascii_case("no.")
+        || clean.eq_ignore_ascii_case("no:")
         || (seg_has_text && clean.eq_ignore_ascii_case("no"))
 }
 
 /// Apartment / unit designator (`Depto 503`, `Apt 4`, `Top 5`, `Stiege 2`, `Tür 12`, `Whg 4`, `Suite 200`,
 /// `Ste 400`, `Ste G`, `Unit 5`, `Piso 3`, `Of 204`, Swedish `Lgh 1302`, Russian `оф. 140`/`пом. 1008`/`кв. 5`/
 /// `стр. 20`, Brazilian `Loja A`/`Sala 204`) stripped only after a house number was already seen in the query.
-fn is_unit_label(t: &str) -> bool {
+pub(crate) fn is_unit_label(t: &str) -> bool {
     t.eq_ignore_ascii_case("depto")
         || t.eq_ignore_ascii_case("dpto")
         || t.eq_ignore_ascii_case("dept")
@@ -1617,10 +2487,42 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         &owned
     };
     let q = strip_leading_district_prefix(q);
+    let apart;
+    let q = if mode == PostcodeMode::Han {
+        apart = crate::asia::split_joined(q);
+        &*apart
+    } else if mode == PostcodeMode::Asia {
+        apart = crate::asia::write_out_moo(q);
+        &*apart
+    } else if mode == PostcodeMode::Central || (mode == PostcodeMode::Caribbean && crate::caribbean::is_puerto_rico(q)) {
+        apart = crate::caribbean::write_out(q);
+        &*apart
+    } else {
+        q
+    };
+    let joined;
+    let q = if mode == PostcodeMode::Mx && has_sn_with_more(q) {
+        joined = join_sn(q);
+        joined.as_str()
+    } else {
+        q
+    };
+    let is_text = |q: &str| is_text_house_number(q) || (mode == PostcodeMode::Africa && is_african_num(q));
     let mut out = Parsed::default();
     let mut num_at = None;
     let mut n_nums = 0;
-    for raw_seg in q.split_inclusive([',', ';']) {
+    let roles = if matches!(mode, PostcodeMode::Asia | PostcodeMode::Han | PostcodeMode::Caribbean | PostcodeMode::Central) {
+        let segs: Vec<Vec<&str>> =
+            q.split_inclusive([',', ';']).map(|s| s.trim_end_matches([',', ';']).split_whitespace().collect()).collect();
+        match mode {
+            PostcodeMode::Han => crate::asia::han_roles(&segs),
+            PostcodeMode::Asia => crate::asia::roles(&segs),
+            _ => crate::caribbean::roles(&segs, mode == PostcodeMode::Central),
+        }
+    } else {
+        Vec::new()
+    };
+    for (seg_no, raw_seg) in q.split_inclusive([',', ';']).enumerate() {
         let ends_comma = raw_seg.ends_with(',');
         let seg = raw_seg.trim_end_matches([',', ';']);
         let tokens: Vec<&str> = seg.split_whitespace().collect();
@@ -1628,12 +2530,25 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         let mut attach_block = false;
         let mut seg_has_text = false;
         let mut skip_next = false;
+        let mut skip_to = 0;
         let mut last_hn_idx: Option<usize> = None;
         for (idx, &raw) in tokens.iter().enumerate() {
+            if idx < skip_to {
+                continue;
+            }
+            if mode == PostcodeMode::Co && raw.starts_with('#') && seg_has_text {
+                if let Some((number, lead, n)) = co_number(&tokens[idx..]) {
+                    out.nums.push((number, lead));
+                    skip_to = idx + n;
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+            }
             // (the number that the token before pushed, unless it is a postcode)
             if out.nums.len() > n_nums {
                 n_nums = out.nums.len();
-                if out.nums.last().is_some_and(|(q, lead)| (1..=3).contains(lead) || is_text_house_number(q)) {
+                if out.nums.last().is_some_and(|(q, lead)| (1..=3).contains(lead) || is_text(q)) {
                     num_at = Some(out.text.len());
                 }
             }
@@ -1647,10 +2562,95 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 attach_block = false;
                 continue;
             }
+            match roles.get(seg_no).and_then(|r| r.get(idx)) {
+                Some(crate::asia::Role::Text) => {
+                    out.text.push_str(raw);
+                    out.text.push(' ');
+                    seg_has_text = true;
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+                Some(crate::asia::Role::Number(n, lead)) => {
+                    out.nums.push((n.clone(), *lead));
+                    last_hn_idx = Some(idx);
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+                Some(crate::asia::Role::Skip) => continue,
+                _ => {}
+            }
             // A UK postcode ("G2 2ND", "SW1A 2AA", "G22ND") is a postcode, not a word: its outward code starts
             // with a letter, and as a word it is in no entry, so no address that holds it would match.
             let raw_next = tokens.get(idx + 1).copied();
             let next = raw_next.map(|n| n.trim_matches(|c: char| !c.is_alphanumeric()));
+            if mode == PostcodeMode::Africa {
+                if is_gh_postcode(t) {
+                    out.nums.push((crate::build::norm_num(t), 0));
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+                // ("3.258 Hill Rogue" is a house)
+                if is_dotted_street_number(t) && (idx > 0 || next.is_none()) {
+                    out.text.push_str(t);
+                    out.text.push(' ');
+                    seg_has_text = true;
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+                // ("Plot 16 Okodi Road", "Via Luanda Sul, Loja 104")
+                if let Some((n, two)) = labelled_num(t, next, AFRICAN_LABELS).filter(|_| out.nums.is_empty()) {
+                    let after = tokens.len() - idx - 1 - usize::from(two);
+                    let alone = after == 0 && idx == 0 && out.comma_at.is_some_and(|at| at == out.text.len());
+                    if (idx == 0 && after > 1) || (idx > 1 && seg_has_text && !is_part_label(t)) || alone {
+                        let label: String = t.chars().take_while(|c| c.is_alphabetic()).collect();
+                        out.nums.push((crate::build::norm_num(&format!("{label}{n}")), 0));
+                        skip_next = two;
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
+                // ("MNY/BWN 371 Bwawani")
+                let two =
+                    next.filter(|n| t.contains('/') && !t.ends_with(|c: char| c.is_ascii_digit()) && n.bytes().all(|b| b.is_ascii_digit()));
+                let num = match two {
+                    Some(n) => african_num(&format!("{t}{n}")),
+                    None => african_num(t),
+                };
+                let parts = is_code_of_parts(t);
+                let after = tokens.len() - idx - 1 - usize::from(two.is_some());
+                // ("Rock Art Site no.5" is a name)
+                let is_house = (idx == 0 || !t.contains(['.', '_']))
+                    && out.nums.iter().all(|n| n.1 > 0)
+                    && match out.comma_at {
+                        // (a short code may name a road: "A1 Nairobi", "Road M4")
+                        None if idx == 0 => {
+                            (after > 0 && parts) || (after > 1 && (t.len() > 4 || !next.is_some_and(is_en_numbered_street_kind)))
+                        }
+                        None => {
+                            // ("Rua 49 E72 Luanda" and "Kuanza F30 Luanda", but "Rua A12 Luanda" and "Block A12 Market Road")
+                            let before_town = after > 0
+                                && !t.contains('-')
+                                && !next.is_some_and(|n| is_en_numbered_street_kind(n) || n.contains(|c: char| c.is_ascii_digit()));
+                            seg_has_text
+                                && (before_town || (after == 0 && (parts || ends_comma || idx > 1)))
+                                && !is_road_word(tokens[idx - 1])
+                        }
+                        // ("Rua Direita, A12, Luanda")
+                        Some(at) => tokens.len() == 1 && at == out.text.len(),
+                    };
+                if let Some(num) = num.filter(|_| is_house) {
+                    skip_next = two.is_some();
+                    out.nums.push((num, 0));
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
+            }
             if let Some(pc) = uk_postcode(t, next).or_else(|| ca_postcode(t, next)) {
                 skip_next = pc.1;
                 out.nums.push((pc.0, 0));
@@ -1767,7 +2767,130 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         continue;
                     }
                 }
-                PostcodeMode::Default | PostcodeMode::Pl | PostcodeMode::UnitSlash => {}
+                PostcodeMode::Mx => {
+                    // ("24 BIS", "530 (C)")
+                    // but not of the street's own number: "Avenida 65 BIS (Norte)", "Calle 20 BIS Norte"
+                    let street_number = idx > 1 && MX_NUMBERED.contains(&fold(tokens[idx - 2].trim_end_matches('.')).as_str());
+                    let follows = !street_number && last_hn_idx.is_some_and(|i| i + 1 == idx);
+                    let suffix = t.eq_ignore_ascii_case("bis")
+                        || (raw.starts_with('(') && raw.ends_with(')') && t.len() <= 2 && t.bytes().all(|b| b.is_ascii_alphabetic()));
+                    if let Some((num, _)) = out.nums.last_mut().filter(|_| follows && suffix) {
+                        num.push_str(&crate::build::norm_num(t));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                    if seg_has_text && raw.len() > 3 && raw.is_char_boundary(3) && raw[..3].eq_ignore_ascii_case("sn-") {
+                        out.nums.push((crate::build::norm_num(raw), 0));
+                        continue;
+                    }
+                    if let Some((lot, n)) = mx_block_lot(&tokens[idx..]).filter(|_| seg_has_text) {
+                        out.nums.push((lot, 0));
+                        skip_to = idx + n;
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Default
+                | PostcodeMode::Pl
+                | PostcodeMode::Co
+                | PostcodeMode::Asia
+                | PostcodeMode::Han
+                | PostcodeMode::Caribbean
+                | PostcodeMode::Central
+                | PostcodeMode::Fr => {}
+                // Australian land without a house number yet has the number of its lot ("Lot 4 Marion Road")
+                PostcodeMode::UnitSlash => {
+                    let lot = next.map(|n| n.trim_matches(|c: char| !c.is_alphanumeric())).filter(|n| {
+                        let digits = n.bytes().take_while(u8::is_ascii_digit).count();
+                        (1..=5).contains(&digits) && n.len() <= digits + 2 && n.is_ascii()
+                    });
+                    // ("Lot 19, Castlemaine" and "Lot 21 Sydney" are places of that name: no street follows)
+                    let street_follows = tokens.len() > idx + 3 && !raw_next.is_some_and(|n| n.ends_with(','));
+                    if let Some(lot) =
+                        lot.filter(|_| street_follows && out.nums.is_empty() && !seg_has_text && t.eq_ignore_ascii_case("lot"))
+                    {
+                        out.nums.push((crate::build::norm_num(&format!("lot{lot}")), 0));
+                        skip_to = idx + 2;
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Ar => {
+                    // ("1308 (O) Avenida Córdoba" in San Juan: the side of the town is a part of the number)
+                    let side = last_hn_idx.is_some_and(|i| i + 1 == idx) && t.len() == 1 && raw.starts_with('(') && raw.ends_with(')');
+                    if let Some((num, _)) = out.nums.last_mut().filter(|_| side) {
+                        num.push_str(&crate::build::norm_num(t));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                    // ("Comuna 7" is a district of Buenos Aires, not a house)
+                    let district = idx > 0 && tokens[idx - 1].eq_ignore_ascii_case("comuna") && t.bytes().all(|b| b.is_ascii_digit());
+                    if district && out.comma_at.is_some() {
+                        out.text.push_str(t);
+                        out.text.push(' ');
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                    if is_ar_postcode(t) {
+                        out.nums.push((crate::build::norm_num(t), 0));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Andes | PostcodeMode::Ec => {
+                    if seg_has_text && out.comma_at.is_none() {
+                        if is_andean_street_number(idx.checked_sub(1).map(|i| tokens[i]), t, next) {
+                            out.text.push_str(t);
+                            out.text.push(' ');
+                            attach_letter = false;
+                            attach_block = false;
+                            continue;
+                        }
+                        if let Some((number, n)) = andean_house_number(&tokens[idx..], out.nums.is_empty(), mode == PostcodeMode::Ec) {
+                            out.nums.push((number, 0));
+                            skip_to = idx + n;
+                            attach_letter = false;
+                            attach_block = false;
+                            continue;
+                        }
+                    }
+                }
+                PostcodeMode::Us => {
+                    if !seg_has_text
+                        && next.is_some_and(|n| n.starts_with(char::is_alphanumeric))
+                        && is_grid_num(&crate::build::norm_num(t))
+                    {
+                        out.nums.push((crate::build::norm_num(t), 0));
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                    if attach_letter && matches!(t, "1/2" | "1/4" | "3/4") {
+                        if let Some((num, _)) = out.nums.last_mut() {
+                            num.push_str(&crate::build::norm_num(t));
+                        }
+                        attach_letter = false;
+                        attach_block = false;
+                        continue;
+                    }
+                }
+                PostcodeMode::Africa => {}
+            }
+            // "2 bis", "17 ter": a house of its own beside number 2, as the shard stores it ("2bis")
+            let numbered_twice = ["bis", "ter", "quater"].iter().any(|b| t.eq_ignore_ascii_case(b));
+            if attach_letter && numbered_twice && mode == PostcodeMode::Fr {
+                if let Some((num, _)) = out.nums.last_mut() {
+                    num.push_str(&crate::build::norm_num(t));
+                }
+                attach_letter = false;
+                attach_block = false;
+                continue;
             }
             // Building / block suffixes immediately after a house number ("11 k-56", "20 k-8", "8 k-34",
             // "11A k-2", or spaced "11 k 56" / "11 k. 56") attach onto the house number so they match the
@@ -1819,7 +2942,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         }
                         let is_street_tok = s.chars().next().is_some_and(char::is_alphabetic)
                             || is_english_ordinal(s)
-                            || (is_bare_street_num(s)
+                            || ((is_bare_street_num(s) || (mode == PostcodeMode::Us && is_grid_street_num(s)))
                                 && tail
                                     .get(j + 1)
                                     .map(|n| n.trim_matches(|c: char| !c.is_alphanumeric()))
@@ -1839,7 +2962,9 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 // "Salt Lake City, 350 N State St"), while preserving European house-number suffixes
                 // ("12 e", "12 e, Wien", "Hauptstraße 12 e Wien", "12 A Hauptstraße").
                 let directional_prefix = is_dir && ((!seg_has_text && street_after >= 1) || street_after >= 2);
-                if !directional_prefix {
+                // ("428 M St NW" is house 428 of M Street)
+                let lettered_street = mode == PostcodeMode::Us && !seg_has_text && next.is_some_and(is_en_numbered_street_kind);
+                if !directional_prefix && !lettered_street {
                     if let Some((num, _)) = out.nums.last_mut() {
                         num.push(raw.as_bytes()[0].to_ascii_lowercase() as char);
                     }
@@ -1923,19 +3048,45 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     attach_block = false;
                     continue;
                 }
+                // "610 25 1/2 Road, Grand Junction", "3479 10 1/2 Sur, Talca": the half belongs to the street
+                let halved = next.is_some_and(|n| matches!(n, "1/2" | "1/4" | "3/4"))
+                    && tokens.get(idx + 2).is_some_and(|n| n.starts_with(char::is_alphabetic));
+                // (and in "20 1/2 Sur 88, Talca", where the number follows)
+                let chilean =
+                    tokens.get(idx + 2).is_some_and(|n| ["sur", "norte", "oriente", "poniente"].iter().any(|d| n.eq_ignore_ascii_case(d)));
+                if halved && (chilean || last_hn_idx.is_some_and(|i| i + 1 == idx)) && t.len() <= 3 && t.bytes().all(|b| b.is_ascii_digit())
+                {
+                    out.text.push_str(t);
+                    out.text.push(' ');
+                    out.text.push_str(next.unwrap_or_default());
+                    out.text.push(' ');
+                    seg_has_text = true;
+                    skip_next = true;
+                    attach_letter = false;
+                    attach_block = false;
+                    continue;
+                }
                 // Bare (suffix-less) numbered street ("746 52 St", "123 West 42 Street Manhattan",
                 // "52 St, Brooklyn", "52 St 746", "W 42 St New York", "14 St NW", "350 S 400 E"):
                 // keep the street number in `out.text` without disturbing prefix street forms
                 // ("746 St Marks Ave", "5 Avenue Victor Hugo", "5 Boulevard Haussmann",
                 // "12 St. Pöltner Straße", "12 ter Rue de la Paix").
-                if prefixed_num.is_none() && is_bare_street_num(ntok) {
+                let long_grid = mode == PostcodeMode::Us
+                    && is_grid_street_num(ntok)
+                    && next.is_some_and(is_en_cardinal_dir)
+                    && idx.checked_sub(1).is_some_and(|i| is_en_cardinal_dir(tokens[i]));
+                if prefixed_num.is_none() && (is_bare_street_num(ntok) || long_grid) {
                     let prev = idx.checked_sub(1).map(|i| tokens[i].trim_matches(|c: char| !c.is_alphanumeric()));
                     let next2 = tokens.get(idx + 2).map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()));
                     let prev_dir = prev.is_some_and(is_en_cardinal_dir);
                     let preceded_by_hn = last_hn_idx.is_some_and(|p| p + 1 == idx || (p + 2 == idx && prev_dir));
                     let is_kind_next = next.is_some_and(is_en_numbered_street_kind);
                     let is_grid_street = preceded_by_hn && prev_dir && next.is_some_and(is_en_cardinal_dir);
+                    // ("411 Road 6480" is house 411 of Road 6480)
+                    let numbered_road = next.is_some_and(|n| n.eq_ignore_ascii_case("road") || n.eq_ignore_ascii_case("rd"))
+                        && next2.is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()));
                     let street_first = is_kind_next
+                        && !(numbered_road && idx == 0 && mode == PostcodeMode::Us)
                         && (next2.is_none()
                             || next2.is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()) || is_en_any_dir(s))
                             || prev_dir
@@ -1963,6 +3114,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                             && !hb.is_empty()
                             && hb[0].is_ascii_digit()
                         {
+                            out.unit = Some((crate::build::norm_num(hnr), ntok.to_ascii_lowercase()));
                             hnr
                         } else {
                             ntok
@@ -1978,7 +3130,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                 // Attach a following single ASCII letter ("12 a" -> "12a") when the token ends with a digit
                 // and is not a standalone postcode before any street or place text.
                 let trailing_digit = norm.bytes().last().is_some_and(|b| b.is_ascii_digit());
-                let postcode_like = lead >= 5 || (lead == 4 && out.text.is_empty());
+                let postcode_like = lead >= 5 || (lead == 4 && out.text.is_empty() && mode != PostcodeMode::Us);
                 attach_letter = trailing_digit && !postcode_like;
                 attach_block = !postcode_like;
                 last_hn_idx = Some(idx);
@@ -2038,7 +3190,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
             let is_house = |(q, lead): &(String, usize)| match lead {
                 1..=3 => true,
                 4 => q.len() > 4,
-                _ => is_text_house_number(q),
+                _ => is_text(q),
             };
             out.house_before_comma = out.nums.iter().any(is_house);
         }
@@ -2172,6 +3324,169 @@ pub fn translit(w: &str) -> Option<String> {
     }
 }
 
+/// Ukrainian Cyrillic words in official Latin romanization (Cabinet of Ministers of Ukraine Resolution 55:
+/// `г -> h`, `зг -> zgh`, `и -> y`, `є/ї/й/ю/я` initial vs medial). Returns `None` when the word has no
+/// Cyrillic letters.
+pub fn translit_uk(w: &str) -> Option<String> {
+    if w.is_ascii() {
+        return None;
+    }
+    let mut out = String::with_capacity(w.len());
+    let mut any = false;
+    let mut chars = w.chars().peekable();
+    let mut initial = true;
+    while let Some(c) = chars.next() {
+        if c == 'з' && chars.peek() == Some(&'г') {
+            chars.next();
+            out.push_str("zgh");
+            any = true;
+            initial = false;
+            continue;
+        }
+        let t = match c {
+            'а' => "a",
+            'б' => "b",
+            'в' => "v",
+            'г' => "h",
+            'ґ' => "g",
+            'д' => "d",
+            'е' => "e",
+            'є' => {
+                if initial {
+                    "ye"
+                } else {
+                    "ie"
+                }
+            }
+            'ж' => "zh",
+            'з' => "z",
+            'и' => "y",
+            'і' => "i",
+            'ї' => {
+                if initial {
+                    "yi"
+                } else {
+                    "i"
+                }
+            }
+            'й' => {
+                if initial {
+                    "y"
+                } else {
+                    "i"
+                }
+            }
+            'к' => "k",
+            'л' => "l",
+            'м' => "m",
+            'н' => "n",
+            'о' => "o",
+            'п' => "p",
+            'р' => "r",
+            'с' => "s",
+            'т' => "t",
+            'у' => "u",
+            'ф' => "f",
+            'х' => "kh",
+            'ц' => "ts",
+            'ч' => "ch",
+            'ш' => "sh",
+            'щ' => "shch",
+            'ь' | 'ъ' => "",
+            'ю' => {
+                if initial {
+                    "yu"
+                } else {
+                    "iu"
+                }
+            }
+            'я' => {
+                if initial {
+                    "ya"
+                } else {
+                    "ia"
+                }
+            }
+            'ы' => "y",
+            'э' => "e",
+            _ => {
+                out.push(c);
+                initial = !c.is_alphanumeric();
+                continue;
+            }
+        };
+        any = true;
+        out.push_str(t);
+        initial = false;
+    }
+    if any && !out.is_empty() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Maps official Ukrainian Latin romanization (Resolution 55: `h` for `г`, `zgh` for `зг`, `y` for `и`,
+/// medial `ie`/`iu`/`ia`) back to the general `translit` form (`g`, `zg`, `i`, `ye`/`yu`/`ya`) so queries like
+/// "Horodotska 100, Lviv" and "Lychakivska 100, Lviv" match existing shards immediately without a rebuild.
+pub fn uk_latin_to_translit(w: &str, langs: u64) -> Option<String> {
+    if langs & UK == 0 || w.len() < 3 || !w.is_ascii() || !w.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let b = w.as_bytes();
+    let mut out = String::with_capacity(b.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < b.len() {
+        if b[i..].starts_with(b"zgh") {
+            out.push_str("zg");
+            i += 3;
+            changed = true;
+            continue;
+        }
+        if b[i..].starts_with(b"kh")
+            || b[i..].starts_with(b"zh")
+            || b[i..].starts_with(b"ch")
+            || b[i..].starts_with(b"sh")
+            || b[i..].starts_with(b"th")
+            || b[i..].starts_with(b"ph")
+        {
+            out.push(b[i] as char);
+            out.push(b[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b[i] == b'h' {
+            out.push('g');
+            i += 1;
+            changed = true;
+            continue;
+        }
+        if i == 0 && b[i..].starts_with(b"yi") {
+            out.push('i');
+            i += 2;
+            changed = true;
+            continue;
+        }
+        if i > 0 && (b[i..].starts_with(b"ie") || b[i..].starts_with(b"iu") || b[i..].starts_with(b"ia")) {
+            out.push('y');
+            out.push(b[i + 1] as char);
+            i += 2;
+            changed = true;
+            continue;
+        }
+        if b[i] == b'y' && !matches!(b.get(i + 1), Some(b'a' | b'e' | b'u')) {
+            out.push('i');
+            i += 1;
+            changed = true;
+            continue;
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
 /// Kölner Phonetik (Postel 1969): German sounds as digits, so "Thalia" and "Dalia" are the same code.
 pub fn koeln(word: &str) -> String {
     let s: Vec<u8> = word.bytes().filter(u8::is_ascii_lowercase).collect();
@@ -2284,6 +3599,9 @@ const STREET_KIND_NL: &[&str] = &["straat", "laan", "weg", "plein", "gracht", "k
 const STREET_KIND_EN: &[&str] =
     &["st", "rd", "ave", "blvd", "dr", "ln", "ct", "sq", "pl", "way", "terrace", "crescent", "close", "parkway", "pkwy", "hwy"];
 const STREET_KIND_FR: &[&str] = &["rue", "av", "bd", "pl", "allee", "chemin", "impasse", "quai", "cours", "route", "passage", "faubourg"];
+/// Mexican streets that have a number for a name ("Avenida 65 BIS", "Privada 5").
+const MX_NUMBERED: &[&str] =
+    &["avenida", "av", "calle", "c", "andador", "and", "privada", "priv", "cerrada", "cda", "retorno", "circuito", "calzada"];
 const STREET_KIND_ES: &[&str] = &["calle", "av", "plaza", "paseo", "pasaje", "camino", "carrera", "ronda"];
 const STREET_KIND_IT: &[&str] = &["via", "viale", "pza", "corso", "largo", "vicolo", "strada"];
 const STREET_KIND_PT: &[&str] = &["r", "av", "praca", "travessa", "estrada", "alameda"];
@@ -2465,6 +3783,11 @@ pub fn ordinal_alt(w: &str, langs: u64) -> Option<String> {
     Some(out)
 }
 
+/// The number of a street in a Utah grid, four or five digits ("8950" in "3057 S 8950 W").
+fn is_grid_street_num(s: &str) -> bool {
+    (4..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_bare_street_num(s: &str) -> bool {
     let b = s.as_bytes();
     (1..=3).contains(&b.len()) && b[0] != b'0' && b.iter().all(u8::is_ascii_digit)
@@ -2631,6 +3954,166 @@ pub fn is_street_connector(w: &str) -> bool {
     )
 }
 
+// (state codes of address registers, spelled out as OSM names the states)
+const STATES_US: &[(&str, &str)] = &[
+    ("AL", "Alabama"),
+    ("AK", "Alaska"),
+    ("AZ", "Arizona"),
+    ("AR", "Arkansas"),
+    ("CA", "California"),
+    ("CO", "Colorado"),
+    ("CT", "Connecticut"),
+    ("DC", "District of Columbia"),
+    ("DE", "Delaware"),
+    ("FL", "Florida"),
+    ("GA", "Georgia"),
+    ("HI", "Hawaii"),
+    ("ID", "Idaho"),
+    ("IL", "Illinois"),
+    ("IN", "Indiana"),
+    ("IA", "Iowa"),
+    ("KS", "Kansas"),
+    ("KY", "Kentucky"),
+    ("LA", "Louisiana"),
+    ("ME", "Maine"),
+    ("MD", "Maryland"),
+    ("MA", "Massachusetts"),
+    ("MI", "Michigan"),
+    ("MN", "Minnesota"),
+    ("MS", "Mississippi"),
+    ("MO", "Missouri"),
+    ("MT", "Montana"),
+    ("NE", "Nebraska"),
+    ("NV", "Nevada"),
+    ("NH", "New Hampshire"),
+    ("NJ", "New Jersey"),
+    ("NM", "New Mexico"),
+    ("NY", "New York"),
+    ("NC", "North Carolina"),
+    ("ND", "North Dakota"),
+    ("OH", "Ohio"),
+    ("OK", "Oklahoma"),
+    ("OR", "Oregon"),
+    ("PA", "Pennsylvania"),
+    ("PR", "Puerto Rico"),
+    ("RI", "Rhode Island"),
+    ("SC", "South Carolina"),
+    ("SD", "South Dakota"),
+    ("TN", "Tennessee"),
+    ("TX", "Texas"),
+    ("UT", "Utah"),
+    ("VT", "Vermont"),
+    ("VA", "Virginia"),
+    ("WA", "Washington"),
+    ("WV", "West Virginia"),
+    ("WI", "Wisconsin"),
+    ("WY", "Wyoming"),
+];
+const STATES_AU: &[(&str, &str)] = &[
+    ("NSW", "New South Wales"),
+    ("VIC", "Victoria"),
+    ("QLD", "Queensland"),
+    ("WA", "Western Australia"),
+    ("SA", "South Australia"),
+    ("TAS", "Tasmania"),
+    ("ACT", "Australian Capital Territory"),
+    ("NT", "Northern Territory"),
+    // (Norfolk Island, Christmas Island, the Cocos Islands and Jervis Bay in the address register)
+    ("OT", "Other Territories"),
+];
+const STATES_CA: &[(&str, &str)] = &[
+    ("AB", "Alberta"),
+    ("BC", "British Columbia"),
+    ("MB", "Manitoba"),
+    ("NB", "New Brunswick"),
+    ("NL", "Newfoundland and Labrador"),
+    ("NS", "Nova Scotia"),
+    ("NT", "Northwest Territories"),
+    ("NU", "Nunavut"),
+    ("ON", "Ontario"),
+    ("PE", "Prince Edward Island"),
+    ("QC", "Québec"),
+    ("SK", "Saskatchewan"),
+    ("YT", "Yukon"),
+];
+const STATES_BR: &[(&str, &str)] = &[
+    ("AC", "Acre"),
+    ("AL", "Alagoas"),
+    ("AP", "Amapá"),
+    ("AM", "Amazonas"),
+    ("BA", "Bahia"),
+    ("CE", "Ceará"),
+    ("DF", "Distrito Federal"),
+    ("ES", "Espírito Santo"),
+    ("GO", "Goiás"),
+    ("MA", "Maranhão"),
+    ("MT", "Mato Grosso"),
+    ("MS", "Mato Grosso do Sul"),
+    ("MG", "Minas Gerais"),
+    ("PA", "Pará"),
+    ("PB", "Paraíba"),
+    ("PR", "Paraná"),
+    ("PE", "Pernambuco"),
+    ("PI", "Piauí"),
+    ("RJ", "Rio de Janeiro"),
+    ("RN", "Rio Grande do Norte"),
+    ("RS", "Rio Grande do Sul"),
+    ("RO", "Rondônia"),
+    ("RR", "Roraima"),
+    ("SC", "Santa Catarina"),
+    ("SP", "São Paulo"),
+    ("SE", "Sergipe"),
+    ("TO", "Tocantins"),
+];
+const STATES_CO: &[(&str, &str)] = &[
+    ("AMA", "Amazonas"),
+    ("ANT", "Antioquia"),
+    ("ARA", "Arauca"),
+    ("ATL", "Atlántico"),
+    ("BOL", "Bolívar"),
+    ("BOY", "Boyacá"),
+    ("CAL", "Caldas"),
+    ("CAQ", "Caquetá"),
+    ("CAS", "Casanare"),
+    ("CAU", "Cauca"),
+    ("CO", "Bogotá, Distrito Capital"),
+    ("CES", "Cesar"),
+    ("CHO", "Chocó"),
+    ("COR", "Córdoba"),
+    ("CUN", "Cundinamarca"),
+    ("GUA", "Guainía"),
+    ("GUV", "Guaviare"),
+    ("HUI", "Huila"),
+    ("LAG", "La Guajira"),
+    ("MAG", "Magdalena"),
+    ("MET", "Meta"),
+    ("NAR", "Nariño"),
+    ("NSA", "Norte de Santander"),
+    ("PUT", "Putumayo"),
+    ("QUI", "Quindío"),
+    ("RIS", "Risaralda"),
+    ("SAN", "Santander"),
+    ("SAP", "San Andrés y Providencia"),
+    ("SUC", "Sucre"),
+    ("TOL", "Tolima"),
+    ("VAC", "Valle del Cauca"),
+    ("VAU", "Vaupés"),
+    ("VID", "Vichada"),
+];
+
+/// The name of a state, province or department that a register gives as a code ("TX" -> "Texas").
+pub fn state_code_name(cc: &str, code: &str) -> Option<&'static str> {
+    let table = match cc.to_ascii_lowercase().as_str() {
+        "us" => STATES_US,
+        "au" => STATES_AU,
+        "ca" => STATES_CA,
+        "br" => STATES_BR,
+        "co" => STATES_CO,
+        _ => return None,
+    };
+    table.iter().find(|(c, _)| code.eq_ignore_ascii_case(c)).map(|&(_, name)| name)
+}
+
 /// Full folded state/province names for standard postal abbreviations in US, AU, CA, and BR.
 /// Matched against `adm.state` at query time so addresses using 2-3 letter postal codes (`CA`,
 /// `NSW`, `QLD`, `ON`, `SP`) match OSM streets whose admin boundaries store full state names
@@ -2757,6 +4240,10 @@ pub fn state_abbr_matches(cc: &str, abbr: &str, state_name: &str) -> bool {
     let Some(targets) = state_abbr_names(cc, abbr) else {
         return false;
     };
+    // ("New Brunswick;Nouveau-Brunswick")
+    if state_name.contains(';') {
+        return state_name.split(';').any(|name| state_abbr_matches(cc, abbr, name.trim()));
+    }
     if state_name.is_ascii() && !state_name.contains('-') {
         targets.iter().any(|&t| state_name.eq_ignore_ascii_case(t))
     } else {
@@ -3082,6 +4569,17 @@ fn has_ordinal_without_space(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn asian_short_forms_and_letters() {
+        assert_eq!(words("Замчдын гдж", 0), words("Замчдын гудамж", 0));
+        assert_eq!(words("Игілік к-сі", KK), words("Игілік көшесі", KK));
+        // letters with two marks (U+1E00 to U+1FFF), the Azerbaijani ə, the Uzbek ʻ
+        assert_eq!(words("Đường Nguyễn Huệ", VI), words("duong nguyen hue", VI));
+        assert_eq!(words("Əhməd Rəcəbli", AZ), words("Ehmed Recebli", AZ));
+        assert_eq!(words("Navoiy koʻchasi", UZ), words("Navoiy ko'chasi", UZ));
+        assert_eq!(directional_alts("spg", ID | EN), &["simpang"]);
+    }
+
     #[test]
     fn parses_uk_postcodes() {
         let p = parse("227 West George Street, G2 2ND Glasgow");
@@ -3420,6 +4918,18 @@ mod tests {
         let p = parse_for("3/246 Swanston St, Melbourne, VIC 3000", PostcodeMode::UnitSlash);
         assert_eq!(p.nums, vec![("246".to_string(), 3), ("3000".to_string(), 4)]);
         assert_eq!(words(&p.text, EN), vec!["swanston", "st", "melbourne", "vic"]);
+        assert_eq!(p.unit, Some(("246".into(), "3/246".into())));
+        // the lot of land without a house number yet
+        let p = parse_for("Lot 4 Marion Road, North Plympton SA 5037", PostcodeMode::UnitSlash);
+        assert_eq!(p.nums, vec![("lot4".to_string(), 0), ("5037".to_string(), 4)]);
+        for place in ["Lot 19, Castlemaine, Victoria, Australia", "Lot 21 Sydney"] {
+            assert!(!parse_for(place, PostcodeMode::UnitSlash).nums.iter().any(|(n, _)| n.starts_with("lot")), "{place}");
+        }
+        let p = parse_for("Lot 21 Wasawasa Road, Nadi", PostcodeMode::from_cc("fj"));
+        assert_eq!(p.nums.first().map(|n| n.0.as_str()), Some("lot21"));
+        let p = parse_for("Parking Lot 4, Perth", PostcodeMode::UnitSlash);
+        assert_eq!(p.nums, vec![("4".to_string(), 1)]);
+        assert!(directional_alts("cct", EN).contains(&"circuit") && directional_alts("terrace", EN).contains(&"tce"));
         // On non-AU/NZ shards, 3/246 remains untouched
         let p_de = parse_for("Hauptstraße 3/246, Wien", PostcodeMode::Default);
         assert_eq!(p_de.nums, vec![("3246".to_string(), 1)]);
@@ -3541,6 +5051,76 @@ mod tests {
         assert_eq!(p.nums, vec![("50".to_string(), 2), ("11122".to_string(), 0)]);
     }
     #[test]
+    fn south_american_postcodes_and_lettered_house_numbers() {
+        let nums = |q: &str, cc: &str| parse_for(q, PostcodeMode::from_cc(cc)).nums.into_iter().map(|n| n.0).collect::<Vec<_>>();
+        // Argentina: the province's letter belongs to the postcode
+        assert_eq!(nums("Cabo Domingo 748, V9420 Río Grande", "ar"), ["748", "v9420"]);
+        assert_eq!(nums("Cosquín 982, C1408AAZ Buenos Aires", "ar"), ["982", "c1408aaz"]);
+        // San Juan adds the side of the town, and "Comuna 7" is a district of Buenos Aires
+        assert_eq!(nums("Avenida Córdoba 1308 (O), J5402AFN San Juan", "ar"), ["1308o", "j5402afn"]);
+        assert_eq!(nums("José Martí 946, Comuna 7, Ciudad Autónoma de Buenos Aires", "ar"), ["946"]);
+        // Mexico: a suffix after the number or the lot
+        assert_eq!(nums("Calle Felipe Villanueva 24 BIS, 06220 Cuauhtémoc", "mx")[0], "24bis");
+        assert_eq!(nums("Avenida Aztecas Mz 60 Lote 21 BIS, Coyoacán", "mx")[0], "mz60lote21bis");
+        assert_eq!(nums("557 AVENIDA 65 BIS (NORTE), 77622 Cozumel", "mx"), ["557", "65", "77622"]);
+        assert_eq!(nums("AV. 65 BIS 24 BIS, 77622 Cozumel", "mx"), ["65", "24bis", "77622"]);
+        assert_eq!(nums("CALLE HISPANA MZA 2 LOTE 6, Ecatepec de Morelos", "mx")[0], "mz2lote6");
+        assert_eq!(nums("CALLE DURAZNO MZ29 LOTE 14, Álvaro Obregón", "mx")[0], "mz29lote14");
+        assert_eq!(nums("calle san francisco de asis mz 89 lote 2 a gustavo a. madero 07188", "mx")[0], "mz89lote2a");
+        assert_eq!(nums("Avenida Lázaro Cárdenas MZ 99 C LOTE 24, Iztapalapa", "mx")[0], "mz99clote24");
+        assert_eq!(nums("calle cobalto mz k lote 4 iztapalapa 09858", "mx")[0], "mzklote4");
+        assert_eq!(nums("C. LAUREL LOTE 17 MZA 2, 56335 Chimalhuacán", "mx")[0], "lote17mz2");
+        assert_eq!(nums("CERRADA LOTE 4 54, 54933 Tultitlán", "mx"), ["4", "54", "54933"]);
+        assert_eq!(nums("CALLE NINGUNO LOTE 5 Y 6, Xochimilco", "mx")[0], "lote5");
+        assert_eq!(nums("CALLE PASEO DE LA ROSA SN,L42, Tlalpan", "mx"), ["snl42"]);
+        assert_eq!(
+            ["MZA 2 LOTE 6", "MANZANA 5 LT 3", "MZ A LOTE 5", "LOTE 17 MZA 2"].map(mx_lot_key),
+            ["mz2lote6", "mz5lote3", "mzalote5", "lote17mz2"]
+        );
+        // Chile and Colorado have streets between two numbers
+        assert_eq!(nums("3479 10 1/2 Sur, Talca", "cl"), ["3479"]);
+        assert_eq!(nums("20 1/2 SUR 88, TALCA, MAULE", "cl"), ["88"]);
+        assert_eq!(nums("610 25 1/2 Rd, Grand Junction, CO", "us"), ["610"]);
+        // Peru: a block, the house in it and its letter
+        assert_eq!(nums("Los Siete Ensayos D-46B, 08002 San Sebastián", "pe")[0], "d46b");
+        assert_eq!(nums("Calca Ñ-15, Wanchaq", "pe")[0], "ñ15");
+        // Quito counts from its axes, with or without a space
+        assert_eq!(nums("Eduardo Salazar Gomez N36-04, 170504 Quito", "ec")[0], crate::build::norm_num("N36-04"));
+        assert_eq!(nums("Mallorca N 24-275, 170408 Quito", "ec")[0], crate::build::norm_num("N24-275"));
+        assert_eq!(nums("Paraiso Oe5-551, 170120 Pomasqui", "ec")[0], crate::build::norm_num("Oe5-551"));
+        assert_eq!(nums("Jirón Progreso F-12, 06002 Cajamarca", "pe")[0], crate::build::norm_num("F-12"));
+        // a lot stands in for the number, but not next to one
+        assert_eq!(nums("Goodrick street Lot 7, Corriverton", "gy"), ["lot7"]);
+        assert_eq!(nums("Calle Colón 12 Local 3, Lima", "pe")[0], "12");
+        for (q, cc, want) in [
+            ("Avenida Río Coca E8 - 126, 170501 Quito", "ec", "e8126"),
+            ("Versalles N17 -190, 170401 Quito", "ec", "n17190"),
+            ("Madrid E12 203, 170525 Quito", "ec", "e12203"),
+            ("Rodrigo Chávez González MZ: RR-1, 090507 Guayaquil", "ec", "mzrr1"),
+            ("Via Alóag Latacunga lote001, 170350 Machachi", "ec", "lote001"),
+            ("Carrera Caverres Bloque 01, 8051 Ciudad Guayana", "ve", "bloque01"),
+            ("Avenida Aragua Galpón 183, 2104 Maracay", "ve", "galpón183"),
+        ] {
+            assert_eq!(nums(q, cc)[0], want, "{q}");
+            assert!(is_text_house_number(want) || want.starts_with(|c: char| c.is_ascii_digit()), "{want}");
+        }
+        // the number of a street is part of its name
+        assert_eq!(nums("Asentamiento E8 76, 04110 Majes", "pe"), ["e8", "76", "04110"]);
+        assert_eq!(nums("Calle 1 casa 5-08, 5001 Zorca", "ve")[0], "1");
+        assert_eq!(nums("Avenida Luis Tufiño Oe. 3-98, 170103 Quito", "ec")[0], "oe398");
+        for q in [
+            "C. 4-2 39, 2015 Guacara",
+            "Calle 4-2 39, 2015 Guacara",
+            "Calle S-1 39, 130214 Manta",
+            "Calle Transversal Parcela 5-6 39, 2115 Turmero",
+        ] {
+            let cc = if q.contains("Manta") { "ec" } else { "ve" };
+            assert_eq!(nums(q, cc)[0], "39", "{q}");
+        }
+        assert_eq!(nums("Calle Sucre 5-12, 3001 Barquisimeto", "ve")[0], "512");
+        assert_eq!(nums("Carrera 5-12 3001 Barquisimeto", "ve")[0], "512");
+    }
+    #[test]
     fn extended_global_languages() {
         assert_eq!(words("Borgartun gt.", IS), vec!["borgartun", "gata"]);
         assert_eq!(words("Rr. Myslym Shyri", SQ), vec!["rruga", "myslym", "shyri"]);
@@ -3560,5 +5140,89 @@ mod tests {
         assert_eq!(country_langs("am"), HY);
         assert_eq!(country_langs("th"), TH);
         assert_eq!(country_langs("kr"), KO);
+    }
+
+    #[test]
+    fn african_labels_and_numbers_before_the_town() {
+        for (query, number) in [
+            ("Plot 16 Okodi Road, Soroti", "plot16"),
+            ("Lugard Road Plot 5, Fort Portal", "plot5"),
+            ("Via Luanda Sul, Loja 104, Talatona", "loja104"),
+            ("rua 49 e72 luanda", "e72"),
+            ("kuanza f30 luanda", "f30"),
+            ("Villa 12 Rue de Thiong, Dakar", "villa12"),
+            ("Bâtiment 12 Rue de Thiong, Dakar", "bâtiment12"),
+            ("Batiment 12 Rue de Thiong, Dakar", "batiment12"),
+        ] {
+            let nums: Vec<_> = parse_for(query, PostcodeMode::Africa).nums.into_iter().map(|n| n.0).collect();
+            assert!(nums.iter().any(|n| n == number), "{query}: {nums:?}");
+        }
+        assert!(is_house_number_in("bâtiment12", "sn"));
+        assert!(is_house_number_in("batiment12", "sn"));
+        for name in [
+            "Class Room Block 1, Dar es Salaam",
+            "Makeni Villa 184/16, Lusaka",
+            "KN 5 Road, Kigali",
+            "KG 9 Ave Kigali",
+            "Hann Maristes HB-242 A22",
+        ] {
+            let nums: Vec<_> = parse_for(name, PostcodeMode::Africa).nums.into_iter().map(|n| n.0).collect();
+            assert!(!nums.iter().any(|n| ["block1", "villa18416", "kn5", "kg9", "hb242"].contains(&n.as_str())), "{name}: {nums:?}");
+        }
+    }
+
+    #[test]
+    fn african_house_numbers_streets_and_postcodes() {
+        let parsed = |q: &str, mode| {
+            let p = parse_for(q, mode);
+            (p.text, p.nums.into_iter().map(|n| n.0).collect::<Vec<_>>().join(" "))
+        };
+        let africa = |q: &str| parsed(q, PostcodeMode::Africa);
+        let is = |text: &str, nums: &str| (text.to_string(), nums.to_string());
+        assert_eq!(africa("J132 Chitungwiza Road, Chitungwiza"), is("Chitungwiza Road Chitungwiza", "j132"));
+        assert_eq!(africa("SD22B Road 5, Galadimawa").1, "sd22b 5");
+        assert_eq!(africa("MKS/KSN/2012 Kisiwani, 33385 Dar es Salaam"), is("Kisiwani Dar es Salaam", "mksksn2012 33385"));
+        assert_eq!(africa("MNY/BWN 371 Bwawani, Dar es Salaam"), is("Bwawani Dar es Salaam", "mnybwn371"));
+        assert_eq!(africa("B-H-S-52 PTP Refugee Camp Road, Zwedru").1, "bhs52");
+        assert_eq!(africa("Rua Direita, A12, Luanda"), is("Rua Direita Luanda", "a12"));
+        assert_eq!(africa("181 Rue 12.275, Cotonou"), is("Rue 12.275 Cotonou", "181"));
+        assert_eq!(africa("12 Capybara Street, Accra GD-110-6313"), is("Capybara Street Accra", "12 gd1106313"));
+        // roads and quarters named by a code stay in the text
+        for q in ["A1 Nairobi", "Road M4, Lusaka", "A1 Road, Gaborone", "Route N1, Dakar", "Area25 Lilongwe", "Covid-19 Centre"] {
+            assert_eq!(africa(q).1, "", "{q}");
+        }
+        assert_eq!(africa("Mphunzi Rock Art Site no.5").1, "5");
+        assert!(is_house_number_in("mksksn2012", "tz") && is_house_number_in("e4913", "gh"));
+        assert!(!is_house_number_in("ga2162036", "gh") && !is_house_number_in("mlh9064", "mt") && !is_house_number_in("ec3r7lp", "gb"));
+        // elsewhere nothing changes
+        assert_eq!(parsed("MKS/KSN/2012 Kisiwani", PostcodeMode::Default).1, "");
+        assert_eq!(PostcodeMode::from_cc("za"), PostcodeMode::Default);
+    }
+
+    #[test]
+    fn nl_live_prefix_preserves_maastr() {
+        assert_eq!(words_query("Maastr", NL, true), vec!["maastr"]);
+        assert_eq!(words_query("Kalverstr. 10", NL, false), vec!["kalverstraat", "10"]);
+        assert_eq!(short_abbr_expansion("kalverstr", NL).as_deref(), Some("kalverstraat"));
+    }
+
+    #[test]
+    fn ukrainian_resolution_55_transliteration() {
+        assert_eq!(translit_uk("городоцька").as_deref(), Some("horodotska"));
+        assert_eq!(translit_uk("личаківська").as_deref(), Some("lychakivska"));
+        assert_eq!(translit_uk("гоголівська").as_deref(), Some("hoholivska"));
+        assert_eq!(translit_uk("згурівка").as_deref(), Some("zghurivka"));
+        assert_eq!(translit_uk("київ").as_deref(), Some("kyiv"));
+        assert_eq!(translit_uk("євгена").as_deref(), Some("yevhena"));
+        assert_eq!(translit_uk("запоріжжя").as_deref(), Some("zaporizhzhia"));
+        assert_eq!(translit_uk("kyiv"), None);
+        assert_eq!(uk_latin_to_translit("horodotska", UK).as_deref(), Some("gorodotska"));
+        assert_eq!(uk_latin_to_translit("lychakivska", UK).as_deref(), Some("lichakivska"));
+        assert_eq!(uk_latin_to_translit("hoholivska", UK).as_deref(), Some("gogolivska"));
+        assert_eq!(uk_latin_to_translit("zghurivka", UK).as_deref(), Some("zgurivka"));
+        assert_eq!(uk_latin_to_translit("kyiv", UK).as_deref(), Some("kiiv"));
+        assert_eq!(uk_latin_to_translit("zaporizhzhia", UK).as_deref(), Some("zaporizhzhya"));
+        assert_eq!(uk_latin_to_translit("shevchenka", UK), None);
+        assert_eq!(uk_latin_to_translit("horodotska", EN), None);
     }
 }

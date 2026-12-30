@@ -715,6 +715,8 @@ fn place(mut p: RawPlace) -> Option<Place> {
             street = area;
         }
     }
+    let cc = p.country_code.as_deref().unwrap_or_default();
+    crate::caribbean::tidy_street(cc, &mut street);
     let kind = if names.is_empty() {
         if housenumber.is_empty() || street.is_empty() {
             return None;
@@ -729,6 +731,9 @@ fn place(mut p: RawPlace) -> Option<Place> {
     } else {
         Kind::Poi
     };
+    if kind == Kind::Street {
+        crate::caribbean::tidy_street(cc, &mut names[0]);
+    }
     let mut city = p.address.take(CITY);
     if kind == Kind::Place && names.first().is_some_and(|n| n.eq_ignore_ascii_case(&city)) {
         city.clear(); // a town is not "in" itself
