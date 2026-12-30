@@ -1090,21 +1090,30 @@ fn house_on_the_same_street_under_the_next_town() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut b = Builder::new("us", text::country_langs("us"));
-    let mut add = |street: &str, city: &str, nums: std::ops::Range<u32>, lat: f64| {
+    let mut add_at = |street: &str, city: &str, state: &str, nums: std::ops::Range<u32>, lon: f64, lat: f64| {
         for (i, n) in nums.step_by(2).enumerate() {
             b.add(&tachyon::build::Place {
                 kind: tachyon::build::Kind::House,
                 street: street.into(),
                 housenumber: n.to_string(),
                 city: city.into(),
-                state: "Illinois".into(),
+                state: state.into(),
                 cc: "us".into(),
-                lon: -87.6,
+                lon,
                 lat: lat - i as f64 * 0.0002,
                 ..Default::default()
             });
         }
     };
+    // two towns of one name, 1,300 km apart: only at the second does the street go on in the next town
+    add_at("Main Street", "Springfield", "Illinois", 3901..3999, -89.6, 39.8);
+    add_at("Main Street", "Springfield", "Massachusetts", 3901..3941, -72.6, 42.1);
+    add_at("Main Street", "Longmeadow", "Massachusetts", 4001..4041, -72.6, 42.09);
+    // the same for a road outside of any town
+    add_at("County Road", "", "Illinois", 3901..3999, -89.6, 39.5);
+    add_at("County Road", "", "Ohio", 3901..3941, -82.6, 40.1);
+    add_at("County Road", "Granville", "Ohio", 4001..4041, -82.6, 40.09);
+    let mut add = |street: &str, city: &str, nums, lat| add_at(street, city, "Illinois", nums, -87.6, lat);
     // the numbers go on where the next town begins
     add("South Drexel Avenue", "Chicago", 3901..3941, 41.824);
     add("South Drexel Avenue", "Hyde Park Township", 3941..3981, 41.819);
@@ -1114,6 +1123,20 @@ fn house_on_the_same_street_under_the_next_town() {
     // two villages next to each other, each with a street that begins at 1
     add("Station Road", "Oakham", 1..41, 41.5);
     add("Station Road", "Ashwell", 1..81, 41.49);
+    // the same where the map has the street of the first, but none of its houses; and 3 km apart, numbered on
+    add("Mill Lane", "Ashwell", 1..81, 41.49);
+    add("South Kenwood Avenue", "Chicago", 3901..3941, 41.824);
+    add("South Kenwood Avenue", "Hyde Park Township", 3941..3981, 41.793);
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        names: vec!["Mill Lane".into()],
+        city: "Oakham".into(),
+        state: "Illinois".into(),
+        cc: "us".into(),
+        lon: -87.6,
+        lat: 41.5,
+        ..Default::default()
+    });
     b.finish(&dir.join("us.idx"), "test").unwrap();
     let w = World::open(&dir).unwrap();
     let ask = |q: &str, bbox: Option<[f64; 4]>| {
@@ -1137,6 +1160,12 @@ fn house_on_the_same_street_under_the_next_town() {
     assert!(ask("3961 South Drexel Avenue, Chicago", box_).iter().all(|h| h.0.is_empty()));
     assert_eq!(ask("3961 South Paxton Avenue, Chicago", None)[0], street("Chicago"));
     assert_eq!(ask("61 Station Road, Oakham", None)[0], street("Oakham"));
+    assert_eq!(ask("61 Mill Lane, Oakham", None)[0], street("Oakham"));
+    assert_eq!(ask("3961 South Kenwood Avenue, Chicago", None)[0], street("Chicago"));
+    // nor at the other town of the same name
+    assert_eq!(ask("4021 Main Street, Springfield, Illinois", None)[0], street("Springfield"));
+    assert_eq!(ask("4021 Main Street, Springfield, Massachusetts", None)[0], house("4021", "Longmeadow"));
+    assert_eq!(ask("4021 County Road, Illinois", None)[0], street(""));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
