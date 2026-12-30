@@ -11,7 +11,7 @@
 //! word numbers alone, never by its text; entries are numbered by rank, so a word too common to gather in full
 //! gives its most important entries first, and the entries around the map's centre cell by cell.
 use crate::build::norm_num;
-use crate::format::{Masks, Shard, ATYPE, CELL, NONE, PFX_MIN_WORDS, UNIT};
+use crate::format::{Ent, Masks, Shard, ATYPE, CELL, NONE, PFX_MIN_WORDS, UNIT};
 use crate::memo::{Key, Memo};
 use crate::scan;
 use crate::stage::{self, Stage};
@@ -41,6 +41,10 @@ const MAX_CANDIDATES: usize = 6_000;
 /// How much a word counts that names the county, state or country an object or a street lies in (a town or a
 /// part of a town: 0.7): "Kirchengasse 4, Bruck an der Leitha" is the street in the town, not in its county.
 const FAR_ROLE: f32 = 0.4;
+/// A street goes on under the name of the next town within this many metres of its last house there, when at least
+/// one of the two pieces is numbered from here on, not from its own beginning.
+const NEXT_TOWN: f64 = 2000.0;
+const NUMBERED_ON: u32 = 100;
 const MARKS: usize = 1 << 13;
 
 #[derive(Clone, Debug, Default)]
@@ -791,7 +795,11 @@ pub fn search_memo(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Ve
 /// no typo needed).
 pub fn search_typed(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
     let t = std::time::Instant::now();
-    let out = search_shard(s, shard, p, memo.filter(|m| m.enabled()));
+    let mut out = search_shard(s, shard, p, memo.filter(|m| m.enabled()));
+    if let Some(h) = house_in_next_town(s, shard, p, &out.0) {
+        out.0.insert(0, h);
+        out.0.truncate(p.limit);
+    }
     stage::add(Stage::Shard, t);
     out
 }
@@ -1117,6 +1125,77 @@ fn strip_de_place_qualifiers(words: &mut Vec<&str>, after_comma_mask: &mut u32) 
     }
     words.truncate(out_idx);
     *after_comma_mask = new_mask;
+}
+
+/// The house asked for when the street in the town asked for comes first and lacks the number, but goes on under
+/// another town with it. The town people write is often not the one on the map: in Chicago the houses of a street
+/// are "Chicago" on one block and "Hyde Park Township" on the next. Streets that only share their name (the next
+/// village has a "Station Road" as well) each begin at 1, or lie apart.
+fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<Hit> {
+    let top = hits.first().filter(|h| !h.is_street_house())?;
+    let street = s.ent(top.ent);
+    if street.kind != 1 {
+        return None;
+    }
+    let parsed = parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc));
+    let num = parsed.nums.first().filter(|n| n.1 > 0)?;
+    // (a number at the end may still be typed)
+    if parsed.nums.len() == 1 && p.q.trim_end().ends_with(num.0.as_str()) {
+        return None;
+    }
+    let mut buf = String::new();
+    let words = words_of(s.strs().get(street.name, &mut buf), s.effective_langs());
+    let words: Vec<&str> = words.iter().take(MAX_WORDS).map(String::as_str).collect();
+    // ("Highway 101": the number is the street's name)
+    if words.is_empty() || words.contains(&num.0.as_str()) {
+        return None;
+    }
+    let first_num = |e: &Ent<'_>| {
+        let mut n = u32::MAX;
+        s.nums(e, |_, h| {
+            n = n.min(h.n);
+            false
+        });
+        n
+    };
+    // its pieces in the town: where each lies (west, north, east, south), and whether it begins at a low number
+    let city = |e: &Ent<'_>| if e.adm == NONE { NONE } else { s.adm(e.adm).city };
+    let own = hits.iter().map(|h| s.ent(h.ent)).filter(|e| e.kind == 1 && e.name == street.name && city(e) == city(&street));
+    let own: Vec<([i32; 4], bool)> = own.map(|e| (e.ext.unwrap_or([e.x, e.y, e.x, e.y]), first_num(&e) < NUMBERED_ON)).collect();
+    let around = |b: [i32; 4]| {
+        let (w, n, e, so) = (f64::from(b[0]) / UNIT, f64::from(b[1]) / UNIT, f64::from(b[2]) / UNIT, f64::from(b[3]) / UNIT);
+        let dy = NEXT_TOWN / 110_540.0;
+        let dx = dy / n.abs().max(so.abs()).to_radians().cos().max(0.1);
+        [w - dx, so - dy, e + dx, n + dy]
+    };
+    let all = own.iter().map(|o| o.0).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1]), a[2].max(b[2]), a[3].min(b[3])])?;
+    let mut area = around(all);
+    if let Some(b) = p.bbox {
+        area = [area[0].max(b[0]), area[1].max(b[1]), area[2].min(b[2]), area[3].min(b[3])];
+    }
+    if area[0] > area[2] || area[1] > area[3] {
+        return None;
+    }
+    let q = Query { q: p.q.clone(), limit: 20, bbox: Some(area), filter: p.filter.clone(), ..Default::default() };
+    let nums = std::slice::from_ref(num);
+    let (found, _, _) = SCRATCH.with(|m| run(s, shard, &q, &words, nums, 0, true, false, true, None, &mut m.borrow_mut(), None));
+    let metres_to = |h: &Hit, b: &[i32; 4]| {
+        let near = (h.x.clamp(b[0].min(b[2]), b[2].max(b[0])), h.y.clamp(b[3].min(b[1]), b[1].max(b[3])));
+        metres(h.x as f64 / UNIT, h.y as f64 / UNIT, near.0 as f64 / UNIT, near.1 as f64 / UNIT)
+    };
+    let mut best: Option<(f64, Hit)> = None;
+    for h in found.iter().filter(|h| h.num != NONE) {
+        let e = s.ent(h.ent);
+        if e.name != street.name || !s.num(&e, h.num).is_some_and(|n| eq_norm_num(&n.0, &num.0)) {
+            continue;
+        }
+        let from_one = first_num(&e) < NUMBERED_ON;
+        let far = own.iter().filter(|o| !(from_one && o.1)).map(|o| metres_to(h, &o.0)).fold(f64::MAX, f64::min);
+        if far <= NEXT_TOWN && best.is_none_or(|b| far < b.0) {
+            best = Some((far, *h));
+        }
+    }
+    best.map(|(_, h)| Hit { score: top.score + 0.01, ..h })
 }
 
 fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
