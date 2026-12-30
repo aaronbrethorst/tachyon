@@ -852,7 +852,7 @@ pub fn search_typed(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (V
     let mut out = search_shard(s, shard, p, memo.filter(|m| m.enabled()));
     let named = named_by_numbers(s, shard, p);
     if !named.is_empty() {
-        out.0.retain(|x| named.iter().all(|h| h.ent != x.ent));
+        out.0.retain(|x| named.iter().all(|h| (h.ent, h.num) != (x.ent, x.num)));
         let top = out.0.first().map_or(0.0, |h| h.score);
         out.0.splice(0..0, named.into_iter().map(|h| Hit { score: h.score.max(top + 0.01), ..h }));
         out.0.truncate(p.limit);
@@ -1208,8 +1208,8 @@ fn strip_de_place_qualifiers(words: &mut Vec<&str>, after_comma_mask: &mut u32) 
     *after_comma_mask = new_mask;
 }
 
-/// "7 11", "24 7", "9 11" are read as a house and a street that is still being typed, but there are objects of that
-/// name too: the best two that have both numbers in it.
+/// "7 11", "24 7", "9 11" are read as a house and a street that is still being typed, but there are objects and
+/// streets of that name too: the best two that have both numbers in it.
 fn named_by_numbers(s: &Shard, shard: u16, p: &Query) -> Vec<Hit> {
     let langs = s.effective_langs();
     let words = words_of(&p.q, langs);
@@ -1223,8 +1223,11 @@ fn named_by_numbers(s: &Shard, shard: u16, p: &Query) -> Vec<Hit> {
         SCRATCH.with(|m| run(s, shard, &wide, mode, &words, &[], 0, false, false, true, None, &mut m.borrow_mut(), None));
     let mut buf = String::new();
     hits.retain(|h| {
-        let name = text::words(s.strs().get(s.ent_name(h.ent), &mut buf), langs);
-        s.ent(h.ent).kind == 2 && words.iter().all(|w| name.iter().any(|n| n == w))
+        // (`text::words` has a number once, however often it is in the name: "11-11")
+        let name = s.strs().get(s.ent_name(h.ent), &mut buf);
+        let times = |w: &str| name.split(|c: char| !c.is_alphanumeric()).filter(|n| *n == w).count();
+        let typed = |w: &str| words.iter().filter(|x| **x == w).count();
+        h.num == NONE && s.ent(h.ent).kind != 0 && words.iter().all(|w| times(w) >= typed(w))
     });
     hits.truncate(2);
     hits
