@@ -2294,11 +2294,7 @@ impl Shard {
             return false;
         }
         let y = ((lat + 90.0).floor() as i32).clamp(0, 179);
-        let x = if lon == 180.0 {
-            359
-        } else {
-            ((lon + 180.0).floor() as i32).rem_euclid(360)
-        };
+        let x = if lon == 180.0 { 359 } else { ((lon + 180.0).floor() as i32).rem_euclid(360) };
         let bit = (y * 360 + x) as usize;
         c[bit / 8] & (1 << (bit % 8)) != 0
     }

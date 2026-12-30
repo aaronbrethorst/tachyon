@@ -96,11 +96,10 @@ pub fn country_langs(cc: &str) -> u64 {
         "lu" => DE | FR,
         "be" => NL | FR,
         "nl" | "sr" => NL,
-        "fr" | "mc" | "sn" | "ci" | "ml" | "bf" | "ne" | "tg" | "bj" | "ga" | "cg" | "cd" | "mg" | "ht" | "gn" | "cf" | "bi"
-        | "km" => FR,
+        "fr" | "mc" | "sn" | "ci" | "ml" | "bf" | "ne" | "tg" | "bj" | "ga" | "cg" | "cd" | "mg" | "ht" | "gn" | "cf" | "bi" | "km" => FR,
         "cm" | "rw" | "mu" | "sc" => EN | FR,
-        "gb" | "ie" | "us" | "au" | "nz" | "za" | "in" | "ng" | "gh" | "ke" | "jm" | "im" | "gg" | "je" | "zw" | "zm" | "tz"
-        | "ug" | "bw" | "na" | "sl" | "lr" | "mw" | "sz" | "ls" | "gm" | "ss" | "et" | "so" | "sh" => EN,
+        "gb" | "ie" | "us" | "au" | "nz" | "za" | "in" | "ng" | "gh" | "ke" | "jm" | "im" | "gg" | "je" | "zw" | "zm" | "tz" | "ug"
+        | "bw" | "na" | "sl" | "lr" | "mw" | "sz" | "ls" | "gm" | "ss" | "et" | "so" | "sh" => EN,
         "ag" | "ai" | "bb" | "bm" | "bs" | "dm" | "gd" | "gi" | "kn" | "ky" | "lc" | "ms" | "tc" | "tt" | "vc" | "vg" => EN,
         "bz" => EN | ES,
         // (streets in English beside those of the country's own language)
@@ -1823,17 +1822,13 @@ pub fn is_house_number_in(q: &str, cc: &str) -> bool {
 }
 
 fn is_african_num(q: &str) -> bool {
-    let gh_postcode = q.is_ascii()
-        && matches!(q.len(), 9 | 10)
-        && q.bytes().skip(2).all(|b| b.is_ascii_digit());
+    let gh_postcode = q.is_ascii() && matches!(q.len(), 9 | 10) && q.bytes().skip(2).all(|b| b.is_ascii_digit());
     let ascii_code = q.is_ascii()
         && q.len() <= 16
         && q.starts_with(|c: char| c.is_ascii_alphabetic())
         && q.bytes().any(|b| b.is_ascii_digit())
         && !gh_postcode;
-    ascii_code
-        || q.strip_prefix("bâtiment")
-            .is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()) && d.len() <= 8)
+    ascii_code || q.strip_prefix("bâtiment").is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit()) && d.len() <= 8)
 }
 
 /// Whether `t` is a code of several parts: "MKS/KSN/2012", "B-H-S-52", "MNY/BWN", not "Covid-19".
@@ -3356,13 +3351,31 @@ pub fn translit_uk(w: &str) -> Option<String> {
             'ґ' => "g",
             'д' => "d",
             'е' => "e",
-            'є' => if initial { "ye" } else { "ie" },
+            'є' => {
+                if initial {
+                    "ye"
+                } else {
+                    "ie"
+                }
+            }
             'ж' => "zh",
             'з' => "z",
             'и' => "y",
             'і' => "i",
-            'ї' => if initial { "yi" } else { "i" },
-            'й' => if initial { "y" } else { "i" },
+            'ї' => {
+                if initial {
+                    "yi"
+                } else {
+                    "i"
+                }
+            }
+            'й' => {
+                if initial {
+                    "y"
+                } else {
+                    "i"
+                }
+            }
             'к' => "k",
             'л' => "l",
             'м' => "m",
@@ -3380,8 +3393,20 @@ pub fn translit_uk(w: &str) -> Option<String> {
             'ш' => "sh",
             'щ' => "shch",
             'ь' | 'ъ' => "",
-            'ю' => if initial { "yu" } else { "iu" },
-            'я' => if initial { "ya" } else { "ia" },
+            'ю' => {
+                if initial {
+                    "yu"
+                } else {
+                    "iu"
+                }
+            }
+            'я' => {
+                if initial {
+                    "ya"
+                } else {
+                    "ia"
+                }
+            }
             'ы' => "y",
             'э' => "e",
             _ => {
