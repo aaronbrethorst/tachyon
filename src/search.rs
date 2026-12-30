@@ -1227,22 +1227,29 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
     let parsed = parse_of(&p.q, mode);
     let mut buf = String::new();
     let words = text::words(s.strs().get(street.name, &mut buf), s.effective_langs());
-    // A postcode is no house: a long number beside other words than the street's ("Great South Road, 1061 Penrose"), or
-    // the postcode of an answer unless the street follows it ("1061 Great South Road").
+    // A postcode is no house: a long number with its country ("A-1230"), beside other words than the street's ("Great
+    // South Road, 1061 Penrose"), or the postcode of an answer unless the street follows it ("1061 Great South Road").
+    let segs: Vec<(&str, Vec<String>)> = p.q.split([',', ';']).map(|seg| (seg, text::words(seg, s.effective_langs()))).collect();
+    let of_street = |seg: &[String]| words.iter().filter(|w| seg.contains(w)).count();
+    let most = segs.iter().map(|seg| of_street(&seg.1)).max().unwrap_or(0);
     let is_postcode = |n: &(String, usize)| {
+        let with_country = |w: &str| w.split_once('-').is_some_and(|(c, pc)| c.chars().all(char::is_alphabetic) && norm_num(pc) == n.0);
         let of_answer = |h: &Hit| {
             let pc = s.ent(h.ent).postcode;
             pc != NONE && s.str(pc).is_some_and(|pc| text::norm_postcode(&pc) == n.0)
         };
-        let seg = p.q.split([',', ';']).find_map(|seg| {
-            let at = seg.split_whitespace().position(|w| norm_num(w) == n.0)?;
-            Some((at, text::words(seg, s.effective_langs())))
-        });
-        n.1 >= 4
-            && seg.is_some_and(|(at, seg)| {
-                let beside_street = seg.iter().any(|w| words.contains(w));
-                (!beside_street && seg.len() > 1) || (!(beside_street && at == 0) && hits.iter().any(of_answer))
-            })
+        if n.1 < 4 {
+            return false;
+        }
+        for (seg, seg_words) in &segs {
+            let is_num = |w: &str| norm_num(w) == n.0 || with_country(w);
+            let Some(at) = seg.split_whitespace().position(is_num) else { continue };
+            let street = most > 0 && of_street(seg_words) == most;
+            return seg.split_whitespace().any(with_country)
+                || (!street && seg_words.len() > 1)
+                || (!(street && at == 0) && hits.iter().any(of_answer));
+        }
+        false
     };
     let first = parsed.nums.iter().position(|n| n.1 > 0 && !is_postcode(n))?;
     let num = &parsed.nums[first];
