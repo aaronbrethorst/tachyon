@@ -399,8 +399,23 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
             }
         }
     }
+    let uk_alt = text::uk_latin_to_translit(w, langs);
+    if let Some(ref alt) = uk_alt {
+        if let Some(i) = dict.find(alt) {
+            x.ids.push((i, 0.99));
+        }
+    }
     if prefix {
         x.range = dict.prefix_range(w);
+        if x.range.0 == x.range.1 {
+            if let Some(ref alt) = uk_alt {
+                let r = dict.prefix_range(alt);
+                if r.0 < r.1 {
+                    x.range = r;
+                    x.chars = alt.chars().count() as f32;
+                }
+            }
+        }
         for alt in text::prefix_alts(w, langs) {
             if let Some(i) = dict.find(alt) {
                 x.ids.push((i, 0.9));
@@ -569,7 +584,7 @@ fn expand_inner(s: &Shard, w: &str, prefix: bool, typos: bool, strict: bool) -> 
 
 /// The entries of a set that lie around a point: cell by cell outwards until there are enough.
 fn around(s: &Shard, lon: f64, lat: f64, set: &IdSet, cap: usize, cands: &mut Vec<u32>) {
-    let (cx, cy) = (((lon * UNIT) as i32).div_euclid(CELL), ((lat * UNIT) as i32).div_euclid(CELL));
+    let (cx, cy) = (crate::format::wrap_grid_x(((lon * UNIT) as i32).div_euclid(CELL)), ((lat * UNIT) as i32).div_euclid(CELL));
     let grid = s.grid_view();
     let start = cands.len();
     grid.cell(cx, cy, |id| {
@@ -587,11 +602,12 @@ fn around(s: &Shard, lon: f64, lat: f64, set: &IdSet, cap: usize, cands: &mut Ve
                 cands.push(id);
             }
         };
-        grid.col_range(cx - r, cy - r, cy + r, &mut push);
-        grid.col_range(cx + r, cy - r, cy + r, &mut push);
+        grid.col_range(crate::format::wrap_grid_x(cx - r), cy - r, cy + r, &mut push);
+        grid.col_range(crate::format::wrap_grid_x(cx + r), cy - r, cy + r, &mut push);
         for dx in (-r + 1)..r {
-            grid.cell(cx + dx, cy - r, &mut push);
-            grid.cell(cx + dx, cy + r, &mut push);
+            let wx = crate::format::wrap_grid_x(cx + dx);
+            grid.cell(wx, cy - r, &mut push);
+            grid.cell(wx, cy + r, &mut push);
         }
         if cands.len() - start >= cap {
             return;
@@ -614,7 +630,7 @@ fn around_mega(
     cap: usize,
     cands: &mut Vec<u32>,
 ) {
-    let (cx, cy) = (((lon * UNIT) as i32).div_euclid(CELL), ((lat * UNIT) as i32).div_euclid(CELL));
+    let (cx, cy) = (crate::format::wrap_grid_x(((lon * UNIT) as i32).div_euclid(CELL)), ((lat * UNIT) as i32).div_euclid(CELL));
     let grid = s.grid_view();
     set.clear();
     let mut cell_ids = 0usize;
@@ -628,11 +644,12 @@ fn around_mega(
         if r == 0 {
             grid.cell(cx, cy, &mut add);
         } else {
-            grid.col_range(cx - r, cy - r, cy + r, &mut add);
-            grid.col_range(cx + r, cy - r, cy + r, &mut add);
+            grid.col_range(crate::format::wrap_grid_x(cx - r), cy - r, cy + r, &mut add);
+            grid.col_range(crate::format::wrap_grid_x(cx + r), cy - r, cy + r, &mut add);
             for dx in (-r + 1)..r {
-                grid.cell(cx + dx, cy - r, &mut add);
-                grid.cell(cx + dx, cy + r, &mut add);
+                let wx = crate::format::wrap_grid_x(cx + dx);
+                grid.cell(wx, cy - r, &mut add);
+                grid.cell(wx, cy + r, &mut add);
             }
         }
         if cell_ids >= SET_IDS {
@@ -651,19 +668,35 @@ fn around_mega(
     });
 }
 
-/// Entries inside a bounding box: for boxes up to 256 grid cells, walk the cells directly and match
-/// against `set` (or accept cell entries up to a cap if `set` overflowed on a tiny box); for larger
-/// boxes, fall back to `around` at the map centre or box centre.
+/// Entries inside a bounding box (including antimeridian-crossing boxes where `b[0] > b[2]`):
+/// for boxes up to 256 grid cells, walk the cells directly and match against `set` (or accept cell
+/// entries up to a cap if `set` overflowed on a tiny box); for larger boxes, fall back to `around`
+/// at the map centre or box centre.
 fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, complete: bool, cands: &mut Vec<u32>) {
     let x0 = ((b[0] * UNIT).floor() as i32).div_euclid(CELL);
     let x1 = ((b[2] * UNIT).ceil() as i32).div_euclid(CELL);
     let y0 = ((b[1] * UNIT).floor() as i32).div_euclid(CELL);
     let y1 = ((b[3] * UNIT).ceil() as i32).div_euclid(CELL);
-    let nx = (x1 - x0 + 1).max(0) as u64;
+    let wraps = b[0] > b[2];
+    let nx = if wraps {
+        (18_000 - x0).max(0) as u64 + (x1 - (-18_000) + 1).max(0) as u64
+    } else {
+        (x1 - x0 + 1).max(0) as u64
+    };
     let ny = (y1 - y0 + 1).max(0) as u64;
     let cells = nx.saturating_mul(ny);
     if cells > 256 {
-        let (lon, lat) = center.unwrap_or(((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5));
+        let default_center = if wraps {
+            let span = (180.0 - b[0]) + (b[2] + 180.0);
+            let mut mid_lon = b[0] + span * 0.5;
+            if mid_lon > 180.0 {
+                mid_lon -= 360.0;
+            }
+            (mid_lon, (b[1] + b[3]) * 0.5)
+        } else {
+            ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5)
+        };
+        let (lon, lat) = center.unwrap_or(default_center);
         around(s, lon, lat, set, 300, cands);
         return;
     }
@@ -671,15 +704,31 @@ fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, comp
     let cap = if scan_all { 4000 } else { 1000 };
     let grid = s.grid_view();
     let mut found = 0usize;
-    for cx in x0..=x1 {
+    let mut visit_col = |cx: i32| -> bool {
         grid.col_range(cx, y0, y1, |id| {
             if found < cap && (scan_all || set.has(id)) {
                 cands.push(id);
                 found += 1;
             }
         });
-        if found >= cap {
-            return;
+        found >= cap
+    };
+    if wraps {
+        for cx in x0..18_000 {
+            if visit_col(cx) {
+                return;
+            }
+        }
+        for cx in -18_000..=x1 {
+            if visit_col(cx) {
+                return;
+            }
+        }
+    } else {
+        for cx in x0..=x1 {
+            if visit_col(cx) {
+                return;
+            }
         }
     }
 }
@@ -912,7 +961,7 @@ fn split_words_at(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: b
 /// A long Thai or Khmer name alone can be more pairs than `MAX_WORDS`, and then the number that tells its lanes
 /// apart ("ซอยประชาสงเคราะห์ 33 แยก 8") would be cut off. It takes the place of a pair of the name.
 fn keep_numbers(w: &mut Vec<String>, comma_word: Option<usize>) -> Option<usize> {
-    let digit = |t: &String| t.len() <= 4 && t.as_bytes()[0].is_ascii_digit();
+    let digit = |t: &String| !t.is_empty() && t.is_ascii() && t.len() <= 4 && t.as_bytes()[0].is_ascii_digit();
     let mut comma_word = comma_word;
     let mut i = MAX_WORDS;
     while i < w.len() {
@@ -1262,7 +1311,7 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
         // Most queries are spelled right. From two words on, the words are first taken as typed; only when no
         // entry has all of them are typos and sounds tried.
         if words.len() >= 2 && p.typos {
-            let (mut hits, full, kind_full) = run(s, shard, p, &words, &nums, after_comma_mask, last_text, false, true, None, sc, memo);
+            let (mut hits, full, kind_full) = run(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, false, true, None, sc, memo);
             let is_unfound_pc_house = |hs: &[Hit]| {
                 nums.len() >= 2
                     && hs.first().is_some_and(|h| {
@@ -1277,7 +1326,7 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
             if full {
                 if nums.is_empty() && should_merge_full_split(s, &words, &hits, langs) {
                     if let Some((sw, smask)) = split_compound_words(s, &words, langs, after_comma_mask, last_text, SplitMode::Exact) {
-                        let (shits, sfull, _) = run(s, shard, p, &sw, &nums, smask, last_text, false, true, None, sc, memo);
+                        let (shits, sfull, _) = run(s, shard, p, mode, &sw, &nums, smask, last_text, false, true, None, sc, memo);
                         if sfull && !shits.is_empty() {
                             merge_split_hits(&mut hits, shits, p.limit);
                         }
@@ -1292,7 +1341,7 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
             // exists in the shard ("Franz Josefskai", "Kurt Schumacherstraße", "Sankt Veitgasse"): exact hits
             // here are both more accurate and faster than a typo scan.
             if let Some((sw, smask)) = split_compound_words(s, &words, langs, after_comma_mask, last_text, SplitMode::Exact) {
-                let (shits, sfull, skind_full) = run(s, shard, p, &sw, &nums, smask, last_text, false, true, None, sc, memo);
+                let (shits, sfull, skind_full) = run(s, shard, p, mode, &sw, &nums, smask, last_text, false, true, None, sc, memo);
                 if sfull && !is_unfound_pc_house(&shits) {
                     return (shits, true, true);
                 }
@@ -1305,19 +1354,19 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
             }
         }
         let (mut hits, mut full, mut kind_full) =
-            run(s, shard, p, &words, &nums, after_comma_mask, last_text, p.typos, false, None, sc, memo);
+            run(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, p.typos, false, None, sc, memo);
         if words.len() >= 2 {
             if full && !p.typos && nums.is_empty() && should_merge_full_split(s, &words, &hits, langs) {
                 if let Some((sw, smask)) = split_compound_words(s, &words, langs, after_comma_mask, last_text, SplitMode::Exact) {
-                    let (shits, sfull, _) = run(s, shard, p, &sw, &nums, smask, last_text, false, false, None, sc, memo);
+                    let (shits, sfull, _) = run(s, shard, p, mode, &sw, &nums, smask, last_text, false, false, None, sc, memo);
                     if sfull && !shits.is_empty() {
                         merge_split_hits(&mut hits, shits, p.limit);
                     }
                 }
             } else if !full {
-                let mode = if !p.typos { SplitMode::Exact } else { SplitMode::UnknownOnly };
-                if let Some((sw, smask)) = split_compound_words(s, &words, langs, after_comma_mask, last_text, mode) {
-                    let (shits, sfull, skind_full) = run(s, shard, p, &sw, &nums, smask, last_text, p.typos, false, None, sc, memo);
+                let split_mode = if !p.typos { SplitMode::Exact } else { SplitMode::UnknownOnly };
+                if let Some((sw, smask)) = split_compound_words(s, &words, langs, after_comma_mask, last_text, split_mode) {
+                    let (shits, sfull, skind_full) = run(s, shard, p, mode, &sw, &nums, smask, last_text, p.typos, false, None, sc, memo);
                     if sfull {
                         return (shits, true, !p.typos);
                     }
@@ -1332,7 +1381,7 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
         if !full && !kind_full && !nums.is_empty() && words.len() >= MIN_WORDS_TO_LEAVE_OUT {
             let cjk = words.iter().any(|w| w.chars().any(text::is_ngram_script));
             if !(cjk && !hits.is_empty()) {
-                let partial = without_words(s, shard, p, &words, &nums, after_comma_mask, last_text, sc, memo);
+                let partial = without_words(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, sc, memo);
                 if hits.is_empty() {
                     hits = partial;
                 } else if !partial.is_empty() {
@@ -1341,12 +1390,12 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
             }
         }
         if hits.is_empty() && !nums.is_empty() && p.q.contains(',') {
-            hits = without_comma_segments(s, shard, p, &nums, sc, memo);
+            hits = without_comma_segments(s, shard, p, mode, &nums, sc, memo);
         }
         if hits.is_empty() && ambiguous_hn_street && langs & text::EN != 0 {
             let hn_nums = [(words[0].to_string(), words[0].len())];
             let (hn_hits, hn_full, _) =
-                run(s, shard, p, &words[1..], &hn_nums, after_comma_mask >> 1, last_text, p.typos, false, None, sc, memo);
+                run(s, shard, p, mode, &words[1..], &hn_nums, after_comma_mask >> 1, last_text, p.typos, false, None, sc, memo);
             if !hn_hits.is_empty() {
                 return (hn_hits, hn_full, false);
             }
@@ -1383,6 +1432,7 @@ fn without_words(
     s: &Shard,
     shard: u16,
     p: &Query,
+    mode: text::PostcodeMode,
     words: &[&str],
     nums: &[(String, usize)],
     after_comma_mask: u32,
@@ -1403,6 +1453,7 @@ fn without_words(
         word_in_dict(dict, w, prefix_at(i))
             || text::directional_alts(w, langs).iter().any(|&a| word_in_dict(dict, a, false))
             || text::short_abbr_expansion(w, langs).is_some_and(|a| word_in_dict(dict, &a, false))
+            || text::uk_latin_to_translit(w, langs).is_some_and(|a| word_in_dict(dict, &a, prefix_at(i)))
             || {
                 let st = text::synonym_of(w, syn);
                 st != w && word_in_dict(dict, st, false)
@@ -1433,7 +1484,7 @@ fn without_words(
                 kept.push(w);
             }
             let spare = n / 2 - out;
-            let (hits, _, _) = run(s, shard, p, &kept, nums, mask, last_text && !left_out(n - 1), false, false, Some(spare), sc, memo);
+            let (hits, _, _) = run(s, shard, p, mode, &kept, nums, mask, last_text && !left_out(n - 1), false, false, Some(spare), sc, memo);
             scored += sc.cands.len();
             if !hits.is_empty() {
                 let penalised = hits.into_iter().map(|mut h| {
@@ -1469,10 +1520,12 @@ fn without_words(
 /// preserving any postcode from the original query so nonexistent streets never degrade into bogus city hits.
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn without_comma_segments(
     s: &Shard,
     shard: u16,
     p: &Query,
+    mode: text::PostcodeMode,
     orig_nums: &[(String, usize)],
     sc: &mut Scratch,
     memo: Option<&Memo>,
@@ -1484,7 +1537,6 @@ fn without_comma_segments(
     }
     let langs = s.effective_langs();
     let syn = &s.meta.synonyms;
-    let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
     let has_orig_pc = orig_nums.iter().any(|(_, d)| *d == 0 || *d >= 4);
 
     let is_noise_seg = |seg: &str| -> bool {
@@ -1668,7 +1720,7 @@ fn without_comma_segments(
             strip_de_place_qualifiers(&mut sw, &mut smask);
         }
         let sub_nums: Vec<(String, usize)> = parsed.nums.into_iter().take(32).collect();
-        let (mut found, _, _) = run(s, shard, p, &sw, &sub_nums, smask, true, false, false, Some(0), sc, memo);
+        let (mut found, _, _) = run(s, shard, p, mode, &sw, &sub_nums, smask, true, false, false, Some(0), sc, memo);
         found.retain(|h| {
             if h.is_street_house() {
                 return true;
@@ -1744,6 +1796,7 @@ fn run(
     s: &Shard,
     shard: u16,
     p: &Query,
+    mode: text::PostcodeMode,
     words: &[&str],
     nums: &[(String, usize)],
     after_comma_mask: u32,
@@ -1761,7 +1814,7 @@ fn run(
         }
     }
     let has_filter = flt.is_some();
-    let unit = parse_of(&p.q, text::PostcodeMode::of(&s.meta.cc, &p.q)).unit.clone();
+    let unit = parse_of(&p.q, mode).unit.clone();
     let allow_houses = flt.is_none_or(Filter::allows_house_number);
     let has_tag_filter = flt.is_some_and(|f| !f.include.is_empty() || !f.exclude.is_empty());
     let allow_atype = match flt.filter(|f| !f.layers.is_empty()) {
@@ -1830,7 +1883,7 @@ fn run(
     // comma, next to the street's own name.
     let before_comma_mask = if after_comma_mask != 0 { (((1u64 << nt.min(32)) - 1) as u32) & !after_comma_mask } else { 0 };
     let place_first = before_comma_mask != 0
-        && !parse_of(&p.q, text::PostcodeMode::of(&s.meta.cc, &p.q)).house_before_comma
+        && !parse_of(&p.q, mode).house_before_comma
         && kind_mask & before_comma_mask == 0
         && kind_mask & after_comma_mask != 0
         && after_comma_mask & !kind_mask & !connector_mask != 0;
@@ -2352,7 +2405,11 @@ fn run(
         let town = (0..nt)
             .filter(|&i| !is_skip(i) && !exp[i].places.is_empty() && exp[i].place_bytes <= 2 * COMMON_WALK)
             .min_by_key(|&i| exp[i].place_bytes);
+        let mut tried = 0usize;
         for (k, (&whole, split)) in num_word.iter().zip(&num_split).enumerate() {
+            if tried >= 4 || near.len() >= MAX_CANDIDATES {
+                break;
+            }
             if pc_word[..n_pc_word].iter().any(|p| p.0 as usize == k) {
                 continue;
             }
@@ -2367,11 +2424,19 @@ fn run(
             if !held {
                 continue;
             }
+            tried += 1;
             for &(_, pc_id) in &pc_word[..n_pc_word] {
-                near.extend(s.postings(pc_id).take(SET_IDS).filter(|&e| set.has(e)));
+                let rem = MAX_CANDIDATES.saturating_sub(near.len());
+                if rem == 0 {
+                    break;
+                }
+                near.extend(s.postings(pc_id).take(SET_IDS).filter(|&e| set.has(e)).take(rem));
             }
             if let Some(i) = town {
                 for &a in &exp[i].places {
+                    if near.len() >= MAX_CANDIDATES {
+                        break;
+                    }
                     Shard::walk_adm_members_raw(adm_off, adm_data, a, |e| {
                         if set.has(e) && near.len() < MAX_CANDIDATES {
                             near.push(e);
@@ -2497,11 +2562,8 @@ fn run(
     let mut toks = [0u32; 96];
     let mut buf = String::new();
     let block = s.meta.cc == "jp";
-    let han = text::PostcodeMode::of(&s.meta.cc, &p.q) == text::PostcodeMode::Han;
-    let asia = matches!(
-        text::PostcodeMode::of(&s.meta.cc, &p.q),
-        text::PostcodeMode::Asia | text::PostcodeMode::Caribbean | text::PostcodeMode::Central
-    );
+    let han = mode == text::PostcodeMode::Han;
+    let asia = matches!(mode, text::PostcodeMode::Asia | text::PostcodeMode::Caribbean | text::PostcodeMode::Central);
     // (in Colombia "15-90" is 90 m past the 15th street)
     let no_range = block || matches!(s.meta.cc.as_str(), "co" | "gt" | "hn");
     let mut dup_mask = 0u32;
@@ -2590,7 +2652,7 @@ fn run(
         if let Some(b) = p.bbox {
             if e.nnum == 0 {
                 let (x, y) = (e.lon(), e.lat());
-                if x < b[0] || x > b[2] || y < b[1] || y > b[3] {
+                if !crate::world::bbox_contains(b, x, y) {
                     continue;
                 }
             }
@@ -2628,9 +2690,9 @@ fn run(
                             break;
                         }
                     }
-                    if j + 1 < nw {
+                    if j + 1 < nw.min(n) {
                         for (k, &(d, l)) in num_split.iter().enumerate().take(32) {
-                            if d == t && l == toks[j + 1] && num_named & (1 << k) == 0 {
+                            if d != NONE && d == t && l == toks[j + 1] && num_named & (1 << k) == 0 {
                                 num_named |= 1 << k;
                                 if j + 1 < 32 {
                                     covered |= 3 << j;
@@ -3136,12 +3198,13 @@ fn run(
             // `interpolate` is an explicit opt-in that the query is complete: a trailing house number ("Wien,
             // Musterstraße 47") is then not one still being typed, or it could never be interpolated.
             let typing = !last_text && !p.interpolate && k == nums.len() - 1;
-            // (no country of `PostcodeMode::Asia` but Brunei has a letter in its postcodes, "BE2319")
-            let lettered_house = (asia || han)
-                && !(q.len() == 6
-                    && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic)
-                    && q.as_bytes()[2..].iter().all(u8::is_ascii_digit));
-            if digits == 0 && !lettered_house && !text::is_text_house_number(q) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
+            // (no country of `PostcodeMode::Asia` but Brunei has a letter in its postcodes, "BE2319";
+            // Caribbean island postcodes like "KY1-1601", "BB18075", "SN 02" are postcodes too)
+            let is_brunei_pc = q.len() == 6
+                && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic)
+                && q.as_bytes()[2..].iter().all(u8::is_ascii_digit);
+            let lettered_house = (asia || han) && !is_brunei_pc && !crate::caribbean::is_norm_island_postcode(q, &s.meta.cc);
+            if digits == 0 && !lettered_house && !text::is_house_number_in(q, &s.meta.cc) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
                 // Country-shaped postcode (`text::parse_for` gives it no leading digits). A house number is never
                 // read from it; entries without a postcode neither gain nor lose.
                 let tail = postcode_tail(q);
@@ -3291,10 +3354,12 @@ fn run(
                     s.nums(&e, |i, h| {
                         if h.n == u32::MAX && eq_norm_num(h.rest, q) {
                             found = Some((i, 1.2, h.x, h.y));
+                            places.clear();
                             return false;
                         }
                         if h.n == u32::MAX && found.is_none() && eq_norm_num(h.rest.trim_start_matches('0'), q) {
                             found = Some((i, 0.8, h.x, h.y));
+                            places.clear();
                         }
                         true
                     });
@@ -3339,6 +3404,7 @@ fn run(
                         s.nums(&e, |i, h| {
                             if h.n == lead && eq_norm_num(h.rest, &both) {
                                 found = Some((i, 1.2, h.x, h.y));
+                                places.clear();
                                 unit_k = Some(k + 1);
                                 return false;
                             }
@@ -3453,7 +3519,7 @@ fn run(
         }
         if let Some(b) = p.bbox {
             let (fx, fy) = (hx as f64 / UNIT, hy as f64 / UNIT);
-            if fx < b[0] || fx > b[2] || fy < b[1] || fy > b[3] {
+            if !crate::world::bbox_contains(b, fx, fy) {
                 continue;
             }
         }
@@ -3776,6 +3842,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
         };
         let qk = (is_de && nchars >= 4 && qw.bytes().all(|b| b.is_ascii_lowercase())).then(|| text::koeln(qw));
         let qtr = text::translit(qw);
+        let quk = text::uk_latin_to_translit(qw, langs);
         let dir_alts = text::directional_alts(qw, langs);
         let ord_alt = text::ordinal_alt(qw, langs);
         let sv_alts = text::sv_street_suffix_alts(qw, langs);
@@ -3789,9 +3856,14 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
                 || ord_alt.as_deref() == Some(tw.as_str())
                 || sv_alts.iter().any(|a| a == tw)
                 || short_alt.as_deref() == Some(tw.as_str())
+                || quk.as_deref() == Some(tw.as_str())
             {
                 Some(WordCand { rank: 0, prio: *prio, field, match_type: "exact", edit_distance: Some(0), matched: tw.as_str() })
-            } else if allow_prefix && ((tw.len() > qw.len() && tw.starts_with(qw)) || pfx_alts.contains(&tw.as_str())) {
+            } else if allow_prefix
+                && ((tw.len() > qw.len() && tw.starts_with(qw))
+                    || quk.as_deref().is_some_and(|u| tw.len() > u.len() && tw.starts_with(u))
+                    || pfx_alts.contains(&tw.as_str()))
+            {
                 Some(WordCand { rank: 1, prio: *prio, field, match_type: "prefix", edit_distance: Some(0), matched: tw.as_str() })
             } else if typo_canons.contains(&tw.as_str()) || fr_ic_alt.as_deref() == Some(tw.as_str()) {
                 Some(WordCand { rank: 2, prio: *prio, field, match_type: "typo", edit_distance: Some(1), matched: tw.as_str() })
@@ -3923,11 +3995,20 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     } else {
         None
     };
+    let explain_mode = text::PostcodeMode::of(&s.meta.cc, q_str);
+    let explain_asia_han = matches!(
+        explain_mode,
+        text::PostcodeMode::Asia | text::PostcodeMode::Han | text::PostcodeMode::Caribbean | text::PostcodeMode::Central
+    );
     let mut unmatched_num = false;
     for (k, (q, digits)) in nums.iter().enumerate() {
         let digits = *digits;
         let typing = !last_text && !p.interpolate && k + 1 == nums.len();
-        if digits == 0 && !text::is_text_house_number(q) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
+        let is_brunei_pc = q.len() == 6
+            && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic)
+            && q.as_bytes()[2..].iter().all(u8::is_ascii_digit);
+        let lettered_house = explain_asia_han && !is_brunei_pc && !crate::caribbean::is_norm_island_postcode(q, &s.meta.cc);
+        if digits == 0 && !lettered_house && !text::is_house_number_in(q, &s.meta.cc) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
             if !postcode.is_empty() {
                 let tail = postcode_tail(q);
                 if postcode == q.as_str() {

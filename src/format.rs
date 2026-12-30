@@ -38,6 +38,14 @@ pub const NONE_OFF: u64 = u64::MAX;
 pub const UNIT: f64 = 1e5;
 /// The grid's cells are this many units wide: 0.01 degrees, about a kilometre.
 pub const CELL: i32 = 1000;
+
+/// Wraps a longitudinal `0.01°` grid column index `cx` across the `±180°` antimeridian (`[-18000, 18000)`).
+#[inline]
+pub fn wrap_grid_x(cx: i32) -> i32 {
+    const MIN_X: i32 = -18_000;
+    const PERIOD: i32 = 36_000;
+    (cx - MIN_X).rem_euclid(PERIOD) + MIN_X
+}
 /// How many of its most important entries a very common beginning of a word keeps ready.
 pub const PFX_TOP: usize = 64;
 pub const PFX_KEY: usize = 16;
@@ -2275,16 +2283,22 @@ impl Shard {
         let b2 = ((h2 as u128 * bits as u128) >> 64) as usize;
         (b[b1 >> 3] & (1 << (b1 & 7))) != 0 && (b[b2 >> 3] & (1 << (b2 & 7))) != 0
     }
-    /// Whether the shard has anything in the one-degree cell around a point.
+    /// Whether the shard has anything in the one-degree cell around a point (wraps longitude across ±180°
+    /// and clamps exact +180° / +90° boundary coordinates).
     pub fn covers(&self, lon: f64, lat: f64) -> bool {
-        if !lon.is_finite() || !lat.is_finite() {
+        if !lon.is_finite() || !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
             return false;
         }
         let c = self.s(Sec::Cover);
-        let (x, y) = ((lon + 180.0).floor() as i32, (lat + 90.0).floor() as i32);
-        if !(0..360).contains(&x) || !(0..180).contains(&y) || c.len() < 360 * 180 / 8 {
+        if c.len() < 360 * 180 / 8 {
             return false;
         }
+        let y = ((lat + 90.0).floor() as i32).clamp(0, 179);
+        let x = if lon == 180.0 {
+            359
+        } else {
+            ((lon + 180.0).floor() as i32).rem_euclid(360)
+        };
         let bit = (y * 360 + x) as usize;
         c[bit / 8] & (1 << (bit % 8)) != 0
     }

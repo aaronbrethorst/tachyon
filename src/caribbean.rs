@@ -52,21 +52,37 @@ fn name_street(name: &mut String) {
 }
 
 /// Whether a query for the shard of the Netherlands is read by the rules of Aruba, Bonaire, Curaçao and Sint Maarten: no
-/// Dutch postcode, and a street that ends in a lettered number (`Kaya Butuela F10`), which the Netherlands do not have.
+/// Dutch postcode, a Caribbean island/capital or Papiamento street prefix, and a lettered house number (`Kaya Butuela F10`),
+/// which the Netherlands do not have.
 pub fn is_dutch_caribbean(q: &str) -> bool {
     let street = q.split(',').next().unwrap_or(q);
     let mut before = false;
     let lettered = |t: &str| t.starts_with(|c: char| c.is_ascii_alphabetic()) && is_lettered(t) && clean(t).len() <= 6;
-    let kaya = |t: &str| ["kaya", "caya", "kaminda"].iter().any(|k| t.eq_ignore_ascii_case(k));
-    let island = q
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|t| ["curacao", "curaçao", "aruba", "bonaire", "maarten"].iter().any(|i| t.to_lowercase() == *i));
-    let found = street.split_whitespace().any(|t| {
-        let hit =
-            before && lettered(t) && (island || kaya(street.split_whitespace().next().unwrap_or("")) || street.trim_end().ends_with(t));
-        before |= t.chars().any(char::is_alphabetic);
-        hit
+    let kaya = |t: &str| ["kaya", "caya", "kaminda", "caminda"].iter().any(|k| t.eq_ignore_ascii_case(k));
+    let island = q.split(|c: char| !c.is_alphanumeric()).any(|t| {
+        matches!(
+            t.to_lowercase().as_str(),
+            "curacao"
+                | "curaçao"
+                | "aruba"
+                | "bonaire"
+                | "maarten"
+                | "saba"
+                | "eustatius"
+                | "willemstad"
+                | "oranjestad"
+                | "kralendijk"
+                | "philipsburg"
+                | "antillen"
+        )
     });
+    let first = street.split_whitespace().next().unwrap_or("");
+    let found = (island || kaya(first))
+        && street.split_whitespace().any(|t| {
+            let hit = before && lettered(t);
+            before |= t.chars().any(char::is_alphabetic);
+            hit
+        });
     let tokens: Vec<&str> = q.split([' ', ',']).filter(|t| !t.is_empty()).collect();
     found && !tokens.iter().enumerate().any(|(i, t)| crate::text::nl_postcode(t, tokens.get(i + 1).copied()).is_some())
 }
@@ -149,6 +165,29 @@ fn is_spanish_kind(w: &str) -> bool {
 pub fn country_of_postcode(t: &str) -> Option<&'static str> {
     island_postcode(t, None)?;
     ["ky", "bb", "vg", "vc", "ms", "ai", "lc"].into_iter().find(|cc| t.get(..2).is_some_and(|h| h.eq_ignore_ascii_case(cc)))
+}
+
+/// Whether a normalised number (`build::norm_num`) is one of the Caribbean island postcodes produced by
+/// `island_postcode` (`ky11601`, `bb18075`, `vg1110`, `vc0100`, `msr1110`, `ai2640`, `lc01601`, `tkca1zz`,
+/// or Bermuda's `sn02`/`hm17` in a Bermuda shard) so search scores it as a postcode rather than a house number.
+pub fn is_norm_island_postcode(q: &str, cc: &str) -> bool {
+    if !q.is_ascii() || q.len() < 4 {
+        return false;
+    }
+    let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+    if q == "tkca1zz" {
+        return true;
+    }
+    let (head, tail) = q.split_at(2);
+    match head {
+        "ky" | "bb" | "lc" => digits(tail, 5),
+        "vg" | "vc" | "ai" => digits(tail, 4),
+        "ms" => tail.strip_prefix('r').is_some_and(|d| digits(d, 4)),
+        "cr" | "dd" | "dv" | "fl" | "ge" | "hm" | "hs" | "ma" | "pg" | "sb" | "sn" | "wk" => {
+            (cc == "bm" || cc.is_empty() || cc == "world") && digits(tail, 2)
+        }
+        _ => false,
+    }
 }
 
 /// The postcodes of the islands: `KY1-1601`, `BB15028`, `LC01 601`, `HM 17`, `VG1110`, `VC0100`, `MSR1110`, `AI-2640`,
@@ -472,8 +511,31 @@ mod tests {
         assert!(is_dutch_caribbean("Blue Bay BB35, Willemstad"));
         assert!(!is_dutch_caribbean("Damrak 1, 1012 LG Amsterdam"));
         assert!(!is_dutch_caribbean("Paviljoen B12, 1012 LG Amsterdam"));
+        assert!(!is_dutch_caribbean("Paviljoen B12, Amsterdam"));
+        assert!(!is_dutch_caribbean("Rijksweg A2, Utrecht"));
         assert!(!is_dutch_caribbean("Wernetstraat 18, Oranjestad"));
         assert_eq!(crate::text::canon("kalverstr", crate::text::NL), "kalverstraat");
+    }
+
+    #[test]
+    fn normalised_island_postcodes_are_recognised() {
+        for (q, cc) in [
+            ("ky11601", "ky"),
+            ("bb18075", "bb"),
+            ("vg1110", "vg"),
+            ("vc0100", "vc"),
+            ("msr1110", "ms"),
+            ("ai2640", "ai"),
+            ("lc01601", "lc"),
+            ("tkca1zz", "tc"),
+            ("sn02", "bm"),
+            ("hm17", "bm"),
+        ] {
+            assert!(is_norm_island_postcode(q, cc), "{q} ({cc})");
+        }
+        assert!(!is_norm_island_postcode("sn02", "nl"));
+        assert!(!is_norm_island_postcode("eb22", "us"));
+        assert!(!is_norm_island_postcode("b1341", "gl"));
     }
 
     #[test]

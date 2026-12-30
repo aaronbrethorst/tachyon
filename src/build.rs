@@ -3097,8 +3097,10 @@ impl Builder {
                 // which one-degree cells of the world the shard has anything in
                 let mut cover = vec![0u8; 360 * 180 / 8];
                 for d in &drafts {
-                    let (x, y) = ((d.x as f64 / 1e7 + 180.0).floor() as i32, (d.y as f64 / 1e7 + 90.0).floor() as i32);
-                    if (0..360).contains(&x) && (0..180).contains(&y) {
+                    let (lon, lat) = (d.x as f64 / 1e7, d.y as f64 / 1e7);
+                    if (-180.0..=180.0).contains(&lon) && (-90.0..=90.0).contains(&lat) {
+                        let x = ((lon + 180.0).floor() as i32).clamp(0, 359);
+                        let y = ((lat + 90.0).floor() as i32).clamp(0, 179);
                         let bit = (y * 360 + x) as usize;
                         cover[bit / 8] |= 1 << (bit % 8);
                     }
@@ -3437,7 +3439,8 @@ fn adm_words(
     near_strs.extend(also.get(&(a[0], a[1])).into_iter().flatten());
     for f in near_strs {
         for w in text::words(strs.get(f), langs) {
-            for w in std::iter::once(text::translit(&w)).flatten().chain(std::iter::once(w.clone())) {
+            let uk = (langs & text::UK != 0).then(|| text::translit_uk(&w)).flatten();
+            for w in std::iter::once(text::translit(&w)).flatten().chain(uk).chain(std::iter::once(w.clone())) {
                 let t = local_id(&mut texts, &w);
                 if !near.contains(&t) {
                     near.push(t);
@@ -3453,7 +3456,8 @@ fn adm_words(
     fs.extend(far_extra.into_iter().map(|f| strs.get(f).to_string()));
     for f in &fs {
         for w in text::words(f, langs) {
-            for w in std::iter::once(text::translit(&w)).flatten().chain(std::iter::once(w.clone())) {
+            let uk = (langs & text::UK != 0).then(|| text::translit_uk(&w)).flatten();
+            for w in std::iter::once(text::translit(&w)).flatten().chain(uk).chain(std::iter::once(w.clone())) {
                 let t = local_id(&mut texts, &w);
                 if !far.contains(&t) && !near.contains(&t) && far.len() < 32 {
                     far.push(t);
@@ -3537,6 +3541,14 @@ fn entry_words(d: &Draft, strs: &Interner, langs: u64, synonyms: &[(String, Stri
             let t = id(&mut texts, &t);
             if !nn.contains(&t) {
                 push(t, &mut xx, 24);
+            }
+        }
+        if langs & text::UK != 0 {
+            if let Some(t) = text::translit_uk(&texts[nn[i] as usize]) {
+                let t = id(&mut texts, &t);
+                if !nn.contains(&t) {
+                    push(t, &mut xx, 24);
+                }
             }
         }
     }

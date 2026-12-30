@@ -248,10 +248,11 @@ impl World {
         out
     }
 
-    /// Country shards whose one-degree cells overlap `b` (`[west, south, east, north]`), largest first.
+    /// Country shards whose one-degree cells overlap `b` (`[west, south, east, north]`, supporting
+    /// antimeridian-crossing boxes where `west > 0 && east < 0`), largest first.
     fn shards_in_bbox(&self, b: [f64; 4]) -> Vec<usize> {
         let [w, s, e, n] = b;
-        if !w.is_finite() || !s.is_finite() || !e.is_finite() || !n.is_finite() || w > e || s > n {
+        if !w.is_finite() || !s.is_finite() || !e.is_finite() || !n.is_finite() || s > n || (w > e && !(w > 0.0 && e < 0.0)) {
             return Vec::new();
         }
         let y0 = ((s + 90.0).floor() as i32).clamp(0, 179);
@@ -260,15 +261,27 @@ impl World {
         let x1 = ((e + 180.0).floor() as i32).clamp(0, 359);
         let mut seen = vec![false; self.shards.len()];
         let mut out: Vec<(u64, usize)> = Vec::new();
+        let mut visit_x = |y: i32, x: i32| {
+            let c = (y * 360 + x) as usize;
+            for &i in &self.cell_shards[self.cells[c] as usize..self.cells[c + 1] as usize] {
+                let i = i as usize;
+                if Some(i) != self.world && !seen[i] {
+                    seen[i] = true;
+                    out.push((self.shards[i].meta.entries, i));
+                }
+            }
+        };
         for y in y0..=y1 {
-            for x in x0..=x1 {
-                let c = (y * 360 + x) as usize;
-                for &i in &self.cell_shards[self.cells[c] as usize..self.cells[c + 1] as usize] {
-                    let i = i as usize;
-                    if Some(i) != self.world && !seen[i] {
-                        seen[i] = true;
-                        out.push((self.shards[i].meta.entries, i));
-                    }
+            if w <= e {
+                for x in x0..=x1 {
+                    visit_x(y, x);
+                }
+            } else {
+                for x in x0..=359 {
+                    visit_x(y, x);
+                }
+                for x in 0..=x1 {
+                    visit_x(y, x);
                 }
             }
         }
@@ -520,8 +533,31 @@ impl World {
             !hits.is_empty() && {
                 let h = &hits[0];
                 let s = &self.shards[h.shard as usize];
-                let parsed = search::parse_of(&p.q, crate::text::PostcodeMode::of(&s.meta.cc, &p.q));
-                let has_pc = parsed.nums.iter().any(|(q, d)| (*d == 0 || *d >= 4) && q.len() >= 4 && !crate::text::is_text_house_number(q));
+                let mode = crate::text::PostcodeMode::of(&s.meta.cc, &p.q);
+                let asia_han = matches!(
+                    mode,
+                    crate::text::PostcodeMode::Asia
+                        | crate::text::PostcodeMode::Han
+                        | crate::text::PostcodeMode::Caribbean
+                        | crate::text::PostcodeMode::Central
+                );
+                let parsed = search::parse_of(&p.q, mode);
+                let is_lettered_house = |q: &str, d: usize| {
+                    if d != 0 || !asia_han {
+                        return false;
+                    }
+                    let is_brunei_pc = q.len() == 6
+                        && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic)
+                        && q.as_bytes()[2..].iter().all(u8::is_ascii_digit);
+                    !is_brunei_pc && !crate::caribbean::is_norm_island_postcode(q, &s.meta.cc)
+                };
+                let has_pc = parsed.nums.iter().any(|(q, d)| {
+                    (*d == 0 || *d >= 4)
+                        && q.len() >= 4
+                        && !is_lettered_house(q, *d)
+                        && !crate::text::is_house_number_in(q, &s.meta.cc)
+                        && !(s.meta.cc == "mx" && crate::text::is_mx_sn(q))
+                });
                 has_pc && {
                     // A sole 4-digit number that already matched as a street house number (e.g. "1600 Pennsylvania Ave")
                     // is not a mismatched postcode.
@@ -799,6 +835,8 @@ impl World {
                             s.may_have_word(st) && if k + 1 == n { s.may_have_prefix(sf) } else { s.may_have_word(sf) }
                         }))
                     || crate::text::directional_alts(w, langs).iter().any(|&alt| s.may_have_word(alt))
+                    || crate::text::uk_latin_to_translit(w, langs)
+                        .is_some_and(|alt| if k + 1 == n { s.may_have_prefix(&alt) } else { s.may_have_word(&alt) })
                     || (k + 1 == n
                         && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| s.may_have_word(&alt)) || {
                             let st = crate::text::synonym_of(w, syn);
@@ -863,6 +901,21 @@ impl World {
                 if let Some(alt_id) = crate::text::directional_alts(w, langs).iter().find_map(|&alt| dict.find(alt)) {
                     score_range(alt_id, alt_id + 1);
                     continue;
+                }
+                if let Some(alt) = crate::text::uk_latin_to_translit(w, langs) {
+                    if k + 1 == n {
+                        let (a, b) = dict.prefix_range(&alt);
+                        if b > a {
+                            if n >= 2 && alt.len() >= 4 && dict.find(&alt).is_some() {
+                                exact_last = true;
+                            }
+                            score_range(a, b);
+                            continue;
+                        }
+                    } else if let Some(alt_id) = dict.find(&alt) {
+                        score_range(alt_id, alt_id + 1);
+                        continue;
+                    }
                 }
                 if k + 1 == n {
                     if let Some(alt_id) = crate::text::short_abbr_expansion(w, langs).and_then(|alt| dict.find(&alt)) {
@@ -969,6 +1022,8 @@ impl World {
                 (if k + 1 == n && preserve_last { s.may_have_prefix(w) } else { s.may_have_word(w) })
                     || crate::text::split_suffix(w, langs).is_some_and(|(st, sf)| s.may_have_word(st) && s.may_have_word(sf))
                     || crate::text::directional_alts(w, langs).iter().any(|&alt| s.may_have_word(alt))
+                    || crate::text::uk_latin_to_translit(w, langs)
+                        .is_some_and(|alt| if k + 1 == n && preserve_last { s.may_have_prefix(&alt) } else { s.may_have_word(&alt) })
                     || (k + 1 == n
                         && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| s.may_have_word(&alt)) || {
                             let st = crate::text::synonym_of(w, syn);
@@ -1048,6 +1103,13 @@ impl World {
                     })
                     || crate::text::split_suffix(w, langs).is_some_and(|(st, sf)| dict.find(st).is_some() && dict.find(sf).is_some())
                     || crate::text::directional_alts(w, langs).iter().any(|&alt| dict.find(alt).is_some())
+                    || crate::text::uk_latin_to_translit(w, langs).is_some_and(|alt| {
+                        (s.may_have_word(&alt) && dict.find(&alt).is_some())
+                            || (k + 1 == n && preserve_last && s.may_have_prefix(&alt) && {
+                                let (a, b) = dict.prefix_range(&alt);
+                                b > a
+                            })
+                    })
                     || (k + 1 == n
                         && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| dict.find(&alt).is_some()) || {
                             let st = crate::text::synonym_of(w, syn);
@@ -1321,25 +1383,45 @@ impl World {
         let cos_lat = lat.to_radians().cos().max(0.05);
         let kx = 111_320.0 * cos_lat;
         let ky = 110_540.0;
+        let wrap_dlon = |mut d: f64| -> f64 {
+            if d > 180.0 {
+                d -= 360.0;
+            } else if d < -180.0 {
+                d += 360.0;
+            }
+            d
+        };
         let dist_sq = |px: f64, py: f64| -> f64 {
-            let dx = (px - lon) * kx;
+            let dx = wrap_dlon(px - lon) * kx;
             let dy = (py - lat) * ky;
             dx * dx + dy * dy
         };
         let seg_dist_sq = |ax: f64, ay: f64, bx: f64, by: f64| -> (f64, i32, i32) {
-            let (dx, dy) = ((bx - ax) * kx, (by - ay) * ky);
+            let d_ax = wrap_dlon(ax - lon);
+            let d_bx = d_ax + wrap_dlon(bx - ax);
+            let (dx, dy) = ((d_bx - d_ax) * kx, (by - ay) * ky);
             let len_sq = dx * dx + dy * dy;
-            let t = if len_sq == 0.0 { 0.0 } else { (((lon - ax) * kx * dx + (lat - ay) * ky * dy) / len_sq).clamp(0.0, 1.0) };
-            let (cx, cy) = (ax + t * (bx - ax), ay + t * (by - ay));
-            let ex = (lon - cx) * kx;
-            let ey = (lat - cy) * ky;
-            (ex * ex + ey * ey, (cx * UNIT).round() as i32, (cy * UNIT).round() as i32)
+            let t = if len_sq == 0.0 { 0.0 } else { ((-d_ax * kx * dx + (lat - ay) * ky * dy) / len_sq).clamp(0.0, 1.0) };
+            let rel_cx = d_ax + t * (d_bx - d_ax);
+            let mut cx_lon = lon + rel_cx;
+            if cx_lon > 180.0 {
+                cx_lon -= 360.0;
+            } else if cx_lon < -180.0 {
+                cx_lon += 360.0;
+            }
+            let cy_lat = ay + t * (by - ay);
+            let ex = -rel_cx * kx;
+            let ey = (lat - cy_lat) * ky;
+            (ex * ex + ey * ey, (cx_lon * UNIT).round() as i32, (cy_lat * UNIT).round() as i32)
         };
-        let (cx, cy) = (((lon * UNIT) as i32).div_euclid(CELL), ((lat * UNIT) as i32).div_euclid(CELL));
+        let (cx, cy) = (crate::format::wrap_grid_x(((lon * UNIT) as i32).div_euclid(CELL)), ((lat * UNIT) as i32).div_euclid(CELL));
         let rings_x = ((radius_km / (1.113 * cos_lat)).ceil() as i32).clamp(0, 48);
         let rings_y = ((radius_km / 1.105).ceil() as i32).clamp(0, 48);
         let rings = rings_x.max(rings_y);
-        let cover_step = (radius_km / 110.5).clamp(0.1, 1.0);
+        // Match the actual reverse grid reach in both axes (never > 0.5° so no 1° cover cell is skipped)
+        // and probe both sides when a sample falls directly on the ±180° antimeridian seam.
+        let cover_step_lon = ((rings_x as f64 + 1.0) * 0.01).clamp(0.1, 0.5);
+        let cover_step_lat = ((rings_y as f64 + 1.0) * 0.01).clamp(0.1, 0.5);
         REV_SCRATCH.with(|cell| {
             let sc = &mut *cell.borrow_mut();
             if sc.found.capacity() > 16_384 {
@@ -1361,7 +1443,14 @@ impl World {
             let ccbuf = &mut sc.ccbuf;
             'shards: for (i, s) in self.shards.iter().enumerate() {
                 if (Some(i) == self.world && self.shards.len() > 1)
-                    || !(-1..=1).any(|dx| (-1..=1).any(|dy| s.covers(lon + dx as f64 * cover_step, lat + dy as f64 * cover_step)))
+                    || !(-1..=1).any(|dx| {
+                        let p_lon = lon + dx as f64 * cover_step_lon;
+                        let on_seam = (p_lon.abs() - 180.0).abs() <= 1e-9;
+                        (-1..=1).any(|dy| {
+                            let p_lat = (lat + dy as f64 * cover_step_lat).clamp(-90.0, 90.0);
+                            s.covers(p_lon, p_lat) || (on_seam && s.covers(-p_lon, p_lat))
+                        })
+                    })
                 {
                     continue;
                 }
@@ -1392,7 +1481,7 @@ impl World {
                                 break 'shards;
                             }
                             let mut ent_cur = (usize::MAX, 0usize, 0usize);
-                            grid.cell(cx + dx, cy + dy, |id| {
+                            grid.cell(crate::format::wrap_grid_x(cx + dx), cy + dy, |id| {
                                 if seen_ent.len() >= MAX_REVERSE_VISITED {
                                     return;
                                 }
@@ -1524,10 +1613,15 @@ impl World {
                             });
                         }
                     }
-                    // nothing in a farther ring can be nearer than what a full ring around the point has given
-                    let reach = (r as f64) * 700.0 * cos_lat;
-                    if found.iter().filter(|f| f.0 <= reach).count() >= limit {
-                        break;
+                    // Always finish at least ring r = 1 (all 8 neighboring cells) before early-stopping so a point near
+                    // a cell border never misses a closer neighbor in the adjacent cell. When limit > 1, require extra
+                    // margin so street-house deduplication cannot shrink the returned list below limit.
+                    if r >= 1 {
+                        let reach = (r as f64) * (1000.0 * cos_lat).min(1000.0);
+                        let stop_at = if limit > 1 { limit.saturating_mul(2).max(limit + 4) } else { limit };
+                        if found.iter().filter(|f| f.0 <= reach).count() >= stop_at {
+                            break;
+                        }
                     }
                 }
             }
@@ -1564,6 +1658,33 @@ impl World {
                 let street = |h: &&(usize, String, bool)| !h.2 && h.1 == *num && (found[h.0].0 - at).abs() <= TOWN_NAME_M;
                 if let Some(d) = named.iter().filter(street).map(|h| found[h.0].0).reduce(f64::max) {
                     found[*n].0 = at.max(d + 0.001);
+                }
+            }
+            // Issue #90: a named POI with address tags is indexed both as a `Kind::Poi` entry and as a street-house
+            // carrying the exact same OSM object and coordinates. At equal distance, rank the named POI ahead of its
+            // own unnamed street-house copy so `/reverse?limit=1` returns the named feature rather than losing its name.
+            let mut named_pois: Vec<(u16, u8, u64, i32, i32, f64)> = Vec::new();
+            for f in found.iter().filter(|f| !f.2.is_street_house()) {
+                let s = &self.shards[f.2.shard as usize];
+                let e = s.ent(f.2.ent);
+                if e.kind == 2 && e.name != NONE && e.osm_id != 0 {
+                    named_pois.push((f.2.shard, e.osm_type, e.osm_id, f.2.x, f.2.y, f.0));
+                }
+            }
+            if !named_pois.is_empty() {
+                for f in found.iter_mut().filter(|f| f.2.is_street_house()) {
+                    let s = &self.shards[f.2.shard as usize];
+                    let e = s.ent(f.2.ent);
+                    if let Some((ot, oid)) = s.num_osm_ent(&e, f.2.num) {
+                        if let Some(poi_rank) = named_pois
+                            .iter()
+                            .filter(|p| p.0 == f.2.shard && p.1 == ot && p.2 == oid && p.3 == f.2.x && p.4 == f.2.y)
+                            .map(|p| p.5)
+                            .reduce(f64::max)
+                        {
+                            f.0 = f.0.max(poi_rank + 0.0005);
+                        }
+                    }
                 }
             }
             found.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1629,6 +1750,7 @@ impl World {
             let s = &self.shards[h.shard as usize];
             let e = s.ent(h.ent);
             let strs = s.strs();
+            let lang = if matches!(lang, "default" | "local") { "" } else { lang };
             let name_id = match lang {
                 "" => e.name,
                 "en" if e.name_en != NONE => e.name_en,
@@ -1826,6 +1948,7 @@ impl World {
             let s = &self.shards[h.shard as usize];
             let e = s.ent(h.ent);
             let strs = s.strs();
+            let lang = if matches!(lang, "default" | "local") { "" } else { lang };
             let name = match lang {
                 "" => e.name,
                 "en" if e.name_en != NONE => e.name_en,
@@ -2095,6 +2218,7 @@ impl World {
                     pr.insert(k.into(), serde_json::Value::String(v));
                 }
             };
+            let lang = if matches!(lang, "default" | "local") { "" } else { lang };
             let name = match lang {
                 "" => s.str(e.name),
                 "en" if e.name_en != NONE => s.str(e.name_en),
@@ -2172,7 +2296,21 @@ fn push_str_json(out: &mut String, v: &str) {
     serde_json::to_writer(unsafe { out.as_mut_vec() }, v).expect("a string");
 }
 
-/// Validates `[west, south, east, north]`: finite, within geographic bounds, `west <= east`, and `south <= north`.
+/// Whether `(lon, lat)` lies inside `[west, south, east, north]` (including antimeridian-crossing boxes `west > east`).
+#[inline]
+pub fn bbox_contains(b: [f64; 4], lon: f64, lat: f64) -> bool {
+    if lat < b[1] || lat > b[3] {
+        return false;
+    }
+    if b[0] <= b[2] {
+        lon >= b[0] && lon <= b[2]
+    } else {
+        lon >= b[0] || lon <= b[2]
+    }
+}
+
+/// Validates `[west, south, east, north]`: finite, within geographic bounds, `south <= north`, and
+/// either `west <= east` or an antimeridian-crossing box (`west > 0 && east < 0`).
 pub fn validate_bbox(b: [f64; 4]) -> Result<[f64; 4], &'static str> {
     if !b.iter().all(|v| v.is_finite()) {
         return Err("bbox must be four numbers: west,south,east,north");
@@ -2184,8 +2322,8 @@ pub fn validate_bbox(b: [f64; 4]) -> Result<[f64; 4], &'static str> {
     {
         return Err("bbox coordinates out of range");
     }
-    if b[0] > b[2] || b[1] > b[3] {
-        return Err("bbox must have west <= east and south <= north");
+    if b[1] > b[3] || (b[0] > b[2] && !(b[0] > 0.0 && b[2] < 0.0)) {
+        return Err("bbox must have west <= east (or cross antimeridian) and south <= north");
     }
     Ok(b)
 }
