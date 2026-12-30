@@ -1,4 +1,5 @@
 /target
+/target-alpine
 *.idx
 *.part
 __pycache__/
