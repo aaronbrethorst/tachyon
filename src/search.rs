@@ -936,17 +936,17 @@ pub fn search_memo(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Ve
 pub fn search_typed(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
     let t = std::time::Instant::now();
     let mut out = search_shard(s, shard, p, memo.filter(|m| m.enabled()));
-    if let Some(h) = house_in_next_town(s, shard, p, &out.0) {
-        // (it may be further down already, as the answer that lacks the town)
-        out.0.retain(|x| (x.ent, x.num) != (h.ent, h.num));
-        out.0.insert(0, h);
-        out.0.truncate(p.limit);
-    }
     let named = named_by_numbers(s, shard, p);
     if !named.is_empty() {
         out.0.retain(|x| named.iter().all(|h| h.ent != x.ent));
         let top = out.0.first().map_or(0.0, |h| h.score);
         out.0.splice(0..0, named.into_iter().map(|h| Hit { score: h.score.max(top + 0.01), ..h }));
+        out.0.truncate(p.limit);
+    }
+    if let Some(h) = house_in_next_town(s, shard, p, &out.0) {
+        // (it may be further down already, as the answer that lacks the town)
+        out.0.retain(|x| (x.ent, x.num) != (h.ent, h.num));
+        out.0.insert(0, h);
         out.0.truncate(p.limit);
     }
     stage::add(Stage::Shard, t);
@@ -1400,6 +1400,8 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
         }
     }
     best.map(|(_, h)| Hit { score: top.score + 0.01, ..h })
+}
+
 /// "7 11", "24 7", "9 11" are read as a house and a street that is still being typed, but there are objects of that
 /// name too: the best two that have both numbers in it.
 fn named_by_numbers(s: &Shard, shard: u16, p: &Query) -> Vec<Hit> {
