@@ -907,7 +907,11 @@ fn leading(h: &str, zeros: bool) -> u32 {
     d.parse().unwrap_or(u32::MAX)
 }
 pub fn norm_num(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+    num_chars(s).collect()
+}
+/// A house number as it is compared: letters and digits only, and not the 號 that only says that it is one ("49之2號" as "49-2").
+pub(crate) fn num_chars(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().filter(|c| c.is_alphanumeric() && !matches!(c, '之' | '號' | '号')).map(crate::asia::ascii_digit).flat_map(char::to_lowercase)
 }
 pub fn street_key_text(name: &str, langs: u64) -> String {
     text::words(name, langs).join(" ")
@@ -1416,7 +1420,7 @@ impl Builder {
         let in_state;
         let town = if ci.is_empty() {
             state
-        } else if pc.is_empty() && !di.is_empty() && a.cc.eq_ignore_ascii_case("nz") {
+        } else if pc.is_empty() && !di.is_empty() && ["nz", "tw"].iter().any(|c| a.cc.eq_ignore_ascii_case(c)) {
             // (Auckland has a Kitchener Street in several of its suburbs, and the register gives no postcode)
             in_state = format!("{ci}\u{1f}{di}");
             in_state.as_str()
@@ -2007,7 +2011,10 @@ impl Builder {
             let (p, f) = (&self.m.drafts[piece as usize], &self.m.drafts[from as usize]);
             let town = |d: &Draft| strs.get(self.n.adms[d.adm as usize][0]).to_lowercase();
             let (p_pc, f_pc) = (strs.get(p.postcode), strs.get(f.postcode));
-            if town(p) != town(f) || (!f.reg_no_pc && !p_pc.is_empty() && !f_pc.is_empty() && p_pc != f_pc) {
+            // (the map names the village of a house in Taiwan where its register names the district, and people write that)
+            let district = |d: &Draft| self.n.adms[d.adm as usize][1];
+            let other_district = self.cc == "tw" && district(f) != empty && district(p) != district(f);
+            if town(p) != town(f) || other_district || (!f.reg_no_pc && !p_pc.is_empty() && !f_pc.is_empty() && p_pc != f_pc) {
                 continue;
             }
             let mut have: HashMap<String, Vec<(i32, i32)>> = HashMap::new();

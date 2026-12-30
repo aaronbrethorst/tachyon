@@ -500,6 +500,7 @@ fetch_overture() {
             'country', country,
             'street', street,
             'number', number,
+            'unit', CASE WHEN country = 'TW' THEN unit END,
             'postcode', postcode,
             'postal_city', postal_city,
             'address_levels', address_levels,

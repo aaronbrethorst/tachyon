@@ -685,7 +685,7 @@ fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, comp
 }
 
 pub(crate) fn eq_norm_num(raw: &str, norm: &str) -> bool {
-    raw.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).eq(norm.chars())
+    crate::build::num_chars(raw).eq(norm.chars())
 }
 
 /// Whether the street of the query has no word of its own, only its kind and directions ("Calle 42", "N 3525 W",
@@ -895,7 +895,7 @@ fn num_word(parsed: &text::Parsed, words: &[&str], langs: u64) -> Option<usize> 
 }
 
 fn split_words_at(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: bool) -> (Vec<String>, Option<usize>) {
-    match comma_at {
+    let (mut w, cw) = match comma_at {
         Some(at) => {
             let tail = text::words_query(&q[at..], langs, preserve_last);
             let mut w = text::words_query(&q[..at], langs, preserve_last && tail.is_empty());
@@ -904,7 +904,31 @@ fn split_words_at(q: &str, comma_at: Option<usize>, langs: u64, preserve_last: b
             (w, Some(cw))
         }
         None => (text::words_query(q, langs, preserve_last), None),
+    };
+    let cw = keep_numbers(&mut w, cw);
+    (w, cw)
+}
+
+/// A long Thai or Khmer name alone can be more pairs than `MAX_WORDS`, and then the number that tells its lanes
+/// apart ("ซอยประชาสงเคราะห์ 33 แยก 8") would be cut off. It takes the place of a pair of the name.
+fn keep_numbers(w: &mut Vec<String>, comma_word: Option<usize>) -> Option<usize> {
+    let digit = |t: &String| t.len() <= 4 && t.as_bytes()[0].is_ascii_digit();
+    let mut comma_word = comma_word;
+    let mut i = MAX_WORDS;
+    while i < w.len() {
+        if !digit(&w[i]) {
+            i += 1;
+        } else {
+            let Some(j) = w[..MAX_WORDS].iter().rposition(|t| !t.is_ascii()) else { break };
+            let number = w.remove(i);
+            w.remove(j);
+            w.insert(MAX_WORDS - 1, number);
+            if comma_word.is_some_and(|c| j < c && c < MAX_WORDS) {
+                comma_word = comma_word.map(|c| c - 1);
+            }
+        }
     }
+    comma_word
 }
 
 /// `text::words`, remembered for the current query of this thread.
@@ -1133,6 +1157,34 @@ fn strip_de_place_qualifiers(words: &mut Vec<&str>, after_comma_mask: &mut u32) 
 }
 
 fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
+    let mode = text::PostcodeMode::from_cc(&s.meta.cc);
+    let out = search_shard_as(s, shard, p, memo, mode);
+    if !matches!(mode, text::PostcodeMode::Asia | text::PostcodeMode::Han) {
+        return out;
+    }
+    // "Building 38, Tegal" and "No.1 Basic Education Primary School" are names of objects. When the number read as
+    // a house is on no street, the query is read by the rules of every country too, and the better answer counts.
+    let house = |h: &Hit| h.is_street_house() || (s.ent(h.ent).kind == 2 && s.ent(h.ent).hnr != NONE);
+    if out.0.first().is_some_and(house) {
+        return out;
+    }
+    let (read, read_plain) = (parse_of(&p.q, mode), parse_of(&p.q, text::PostcodeMode::Default));
+    if read.nums == read_plain.nums {
+        return out;
+    }
+    let plain = search_shard_as(s, shard, p, memo, text::PostcodeMode::Default);
+    // (an object that has the "number" as a word of its name has more of the query than a town without the number)
+    let as_word = read_plain.nums.len() < read.nums.len();
+    let score = |r: &[Hit]| r.first().map_or(f32::NEG_INFINITY, |h| h.score);
+    if plain.1 && !plain.0.is_empty() && (as_word || score(&plain.0) > score(&out.0)) {
+        plain
+    } else {
+        out
+    }
+}
+
+/// A shard's answer when the house numbers and postcodes of the query are read by the rules of `mode`.
+fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: text::PostcodeMode) -> (Vec<Hit>, bool, bool) {
     let langs = s.effective_langs();
     let all = words_of(&p.q, langs);
     if all.is_empty() || s.n_ents == 0 {
@@ -1143,7 +1195,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
     // House numbers are read from the query as typed, so "4/2" and "12-14" stay one house number: its digits and
     // letters, and how many of them are the leading number. A number inside a name ("国道266号", "US-101") is a
     // word of the text like any other.
-    let parsed = parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc));
+    let parsed = parse_of(&p.q, mode);
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let preserve_last = last_text && !p.q.trim_end().ends_with('.');
     let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);
@@ -2430,6 +2482,8 @@ fn run(
     let mut toks = [0u32; 96];
     let mut buf = String::new();
     let block = s.meta.cc == "jp";
+    let han = text::PostcodeMode::from_cc(&s.meta.cc) == text::PostcodeMode::Han;
+    let asia = text::PostcodeMode::from_cc(&s.meta.cc) == text::PostcodeMode::Asia;
     // (in Colombia "15-90" is 90 m past the 15th street)
     let no_range = block || s.meta.cc == "co";
     let mut dup_mask = 0u32;
@@ -3064,7 +3118,12 @@ fn run(
             // `interpolate` is an explicit opt-in that the query is complete: a trailing house number ("Wien,
             // Musterstraße 47") is then not one still being typed, or it could never be interpolated.
             let typing = !last_text && !p.interpolate && k == nums.len() - 1;
-            if digits == 0 && !text::is_text_house_number(q) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
+            // (no country of `PostcodeMode::Asia` but Brunei has a letter in its postcodes, "BE2319")
+            let lettered_house = (asia || han)
+                && !(q.len() == 6
+                    && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic)
+                    && q.as_bytes()[2..].iter().all(u8::is_ascii_digit));
+            if digits == 0 && !lettered_house && !text::is_text_house_number(q) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
                 // Country-shaped postcode (`text::parse_for` gives it no leading digits). A house number is never
                 // read from it; entries without a postcode neither gain nor lose.
                 let tail = postcode_tail(q);
@@ -3218,6 +3277,16 @@ fn run(
                         }
                         if h.n == u32::MAX && found.is_none() && eq_norm_num(h.rest.trim_start_matches('0'), q) {
                             found = Some((i, 0.8, h.x, h.y));
+                        }
+                        true
+                    });
+                }
+                // "No. 153" and "৫৭" are text too
+                if found.is_none() && digits > 0 && asia {
+                    s.nums(&e, |i, h| {
+                        if h.n == u32::MAX && crate::asia::number_key(h.rest) == *q {
+                            found = Some((i, 1.2, h.x, h.y));
+                            return false;
                         }
                         true
                     });
@@ -3960,6 +4029,16 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_name_keeps_its_numbers() {
+        for q in ["ซอยประชาสงเคราะห์ 33 แยก 8, กรุงเทพมหานคร", "ซอยวิภาวดีรังสิต 2 แยก 4-7, กรุงเทพมหานคร"]
+        {
+            let (w, _) = split_words_at(q, q.find(','), text::TH, false);
+            let digits = |w: &[String]| w.iter().filter(|t| t.as_bytes()[0].is_ascii_digit()).count();
+            assert!(w.len() > MAX_WORDS && digits(&w[..MAX_WORDS]) == digits(&w), "{w:?}");
+        }
+    }
 
     #[test]
     fn after_comma_mask_is_positional_when_words_repeat() {

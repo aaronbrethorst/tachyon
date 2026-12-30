@@ -8100,3 +8100,44 @@ fn rural_streets_without_city_or_postcode_do_not_merge_country_wide() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// In Asia a number with a letter or a label is a house, unless the map knows an object of that name and no such house.
+#[test]
+fn asian_house_numbers_and_objects_named_like_them() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon_asian_numbers_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let place = |id: u64, kind: Kind, name: &str, street: &str, number: &str, key: &str, value: &str| Place {
+        osm_type: b'N',
+        osm_id: id,
+        kind,
+        names: if name.is_empty() { vec![] } else { vec![name.into()] },
+        street: street.into(),
+        housenumber: number.into(),
+        city: if name == "Mumbai" { String::new() } else { "Mumbai".into() },
+        lon: 72.87 + id as f64 / 1e4,
+        lat: 19.07,
+        importance: if name == "Mumbai" { 0.7 } else { 0.1 },
+        key: key.into(),
+        value: value.into(),
+        cc: "in".into(),
+        ..Default::default()
+    };
+    let mut b = Builder::new("in", 0);
+    b.add(&place(1, Kind::Place, "Mumbai", "", "", "place", "city"));
+    b.add(&place(2, Kind::Street, "Hill Road", "", "", "highway", "residential"));
+    b.add(&place(3, Kind::House, "", "Hill Road", "C-295", "building", "yes"));
+    b.add(&place(4, Kind::Poi, "B10", "", "", "building", "apartments"));
+    b.finish(&dir.join("in.idx"), "test").unwrap();
+
+    let w = World::open(&dir).unwrap();
+    let first = |q: &str| {
+        let hits = w.search(&Query { q: q.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        v["features"][0]["properties"].clone()
+    };
+    assert_eq!(first("C-295 Hill Road, Mumbai")["housenumber"], "C-295");
+    assert_eq!(first("B10, Mumbai")["name"], "B10");
+    let _ = std::fs::remove_dir_all(&dir);
+}
