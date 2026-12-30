@@ -1081,6 +1081,333 @@ fn reverse_finds_ew_and_ns_side_arms_within_one_cell() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The town typed is often not the one on the map: a street of Chicago is numbered on through "Hyde Park Township".
+/// When the street in the town asked for lacks the number, the house where the same street goes on comes first, and
+/// that street behind it.
+#[test]
+fn house_on_the_same_street_under_the_next_town() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-next-town", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("us", text::country_langs("us"));
+    let mut add_at = |street: &str, city: &str, state: &str, nums: std::ops::Range<u32>, lon: f64, lat: f64| {
+        for (i, n) in nums.step_by(2).enumerate() {
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::House,
+                street: street.into(),
+                housenumber: n.to_string(),
+                city: city.into(),
+                state: state.into(),
+                cc: "us".into(),
+                lon,
+                lat: lat - i as f64 * 0.0002,
+                ..Default::default()
+            });
+        }
+    };
+    // two towns of one name, 1,300 km apart: only at the second does the street go on in the next town
+    add_at("Main Street", "Springfield", "Illinois", 3901..3999, -89.6, 39.8);
+    add_at("Main Street", "Springfield", "Massachusetts", 3901..3941, -72.6, 42.1);
+    add_at("Main Street", "Longmeadow", "Massachusetts", 4001..4041, -72.6, 42.09);
+    // the same for a road outside of any town
+    add_at("County Road", "", "Illinois", 3901..3999, -89.6, 39.5);
+    add_at("County Road", "", "Ohio", 3901..3941, -82.6, 40.1);
+    add_at("County Road", "Granville", "Ohio", 4001..4041, -82.6, 40.09);
+    let mut add = |street: &str, city: &str, nums, lat| add_at(street, city, "Illinois", nums, -87.6, lat);
+    // the numbers go on where the next town begins
+    add("South Drexel Avenue", "Chicago", 3901..3941, 41.824);
+    add("South Drexel Avenue", "Hyde Park Township", 3941..3981, 41.819);
+    // the same name 11 km away is another street
+    add("South Paxton Avenue", "Chicago", 3901..3941, 41.824);
+    add("South Paxton Avenue", "Calumet City", 3941..3981, 41.719);
+    // two villages next to each other, each with a street that begins at 1
+    add("Station Road", "Oakham", 1..41, 41.5);
+    add("Station Road", "Ashwell", 1..81, 41.49);
+    // the same where the map has the street of the first, but none of its houses; and 3 km apart, numbered on
+    add("Mill Lane", "Ashwell", 1..81, 41.49);
+    add("South Kenwood Avenue", "Chicago", 3901..3941, 41.824);
+    add("South Kenwood Avenue", "Hyde Park Township", 3941..3981, 41.793);
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        names: vec!["Mill Lane".into()],
+        city: "Oakham".into(),
+        state: "Illinois".into(),
+        cc: "us".into(),
+        lon: -87.6,
+        lat: 41.5,
+        ..Default::default()
+    });
+    b.finish(&dir.join("us.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let ask = |q: &str, bbox: Option<[f64; 4]>| {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, bbox, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let of = |f: &serde_json::Value| {
+            let p = &f["properties"];
+            let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+            (text("housenumber"), text("city"))
+        };
+        v["features"].as_array().unwrap().iter().map(of).collect::<Vec<_>>()
+    };
+    let (house, street) = (|n: &str, c: &str| (n.to_string(), c.to_string()), |c: &str| (String::new(), c.to_string()));
+    let found = ask("3961 South Drexel Avenue, Chicago", None);
+    assert_eq!(found[..2], [house("3961", "Hyde Park Township"), street("Chicago")]);
+    // the house is found once, also where it was behind the street already
+    let s = tachyon::format::Shard::open(&dir.join("us.idx")).unwrap();
+    let p = Query { q: "3961 South Drexel Avenue, Chicago".into(), limit: 5, typos: true, ..Default::default() };
+    let hits = tachyon::search::search(&s, 0, &p);
+    assert_eq!(hits.iter().filter(|h| (h.ent, h.num) == (hits[0].ent, hits[0].num)).count(), 1, "{hits:?}");
+    // the town asked for comes first where it has the number, a house nowhere is made up
+    assert_eq!(ask("3921 South Drexel Avenue, Chicago", None)[0], house("3921", "Chicago"));
+    assert_eq!(ask("3999 South Drexel Avenue, Chicago", None)[0], street("Chicago"));
+    // never outside the box, on a street of the same name elsewhere, or in the next village
+    let box_ = Some([-87.7, 41.8195, -87.5, 41.9]);
+    assert!(ask("3961 South Drexel Avenue, Chicago", box_).iter().all(|h| h.0.is_empty()));
+    assert_eq!(ask("3961 South Paxton Avenue, Chicago", None)[0], street("Chicago"));
+    assert_eq!(ask("61 Station Road, Oakham", None)[0], street("Oakham"));
+    assert_eq!(ask("61 Mill Lane, Oakham", None)[0], street("Oakham"));
+    assert_eq!(ask("3961 South Kenwood Avenue, Chicago", None)[0], street("Chicago"));
+    // nor at the other town of the same name
+    assert_eq!(ask("4021 Main Street, Springfield, Illinois", None)[0], street("Springfield"));
+    assert_eq!(ask("4021 Main Street, Springfield, Massachusetts", None)[0], house("4021", "Longmeadow"));
+    assert_eq!(ask("4021 County Road, Illinois", None)[0], street(""));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same for a house number of two words, one with a unit, and in a view across the antimeridian.
+#[test]
+fn house_under_the_next_town_by_any_form_of_its_number() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-next-town-forms", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (cc, lon, lat, number) in [("us", -87.6, 41.8, "3961 303"), ("nz", 174.8, -41.3, "2/3961"), ("fj", 179.98, -16.8, "2/3961")] {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        for (city, number, lat) in
+            [("Newtown", "3901", lat), ("Newtown", "3921", lat), ("Berhampore", "3961", lat - 0.004), ("Berhampore", number, lat - 0.005)]
+        {
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::House,
+                street: "Rintoul Avenue".into(),
+                housenumber: number.into(),
+                city: city.into(),
+                cc: cc.into(),
+                lon,
+                lat,
+                ..Default::default()
+            });
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+        let w = World::open(&dir.join(format!("{cc}.idx"))).unwrap();
+        for bbox in [None, Some([179.0, -20.0, -179.0, -10.0])].into_iter().take(if cc == "fj" { 2 } else { 1 }) {
+            for asked in ["3961", number] {
+                let q = format!("{asked} Rintoul Avenue, Newtown");
+                let hits = w.search(&Query { q: q.clone(), limit: 5, typos: true, bbox, ..Default::default() });
+                let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+                let p = &v["features"][0]["properties"];
+                assert_eq!((p["housenumber"].as_str(), p["city"].as_str()), (Some(asked), Some("Berhampore")), "{cc} {q} {bbox:?}: {v}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A postcode of four digits is not the number of a house in the next town, on whichever side of the town it stands.
+#[test]
+fn postcode_is_no_house_under_the_next_town() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-next-town-postcode", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("nz", text::country_langs("nz"));
+    for i in 0..40u32 {
+        let (first, city, postcode) = if i < 20 { (901, "Penrose", "1061") } else { (1001, "Otahuhu", "1062") };
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            street: "Great South Road".into(),
+            housenumber: (first + 5 * (i % 20)).to_string(),
+            city: city.into(),
+            postcode: postcode.into(),
+            cc: "nz".into(),
+            lon: 174.8,
+            lat: -36.9 - f64::from(i) * 0.0003,
+            ..Default::default()
+        });
+    }
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        street: "Great South Road".into(),
+        housenumber: "1061".into(),
+        city: "Otahuhu".into(),
+        postcode: "1062".into(),
+        cc: "nz".into(),
+        lon: 174.8,
+        lat: -36.912,
+        ..Default::default()
+    });
+    b.finish(&dir.join("nz.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (q, number, city) in [
+        ("Great South Road, 1061 Penrose", None, "Penrose"),
+        ("Great South Road, Penrose 1061, New Zealand", None, "Penrose"),
+        ("1061 Penrose, Great South Road 5", None, "Penrose"),
+        // (a postcode that no street here has)
+        ("Great South Road, 1021 Penrose", None, "Penrose"),
+        ("1021 Great South Road, 1061 Penrose", Some("1021"), "Otahuhu"),
+        ("1061 Penrose, 1021 Great South Road", Some("1021"), "Otahuhu"),
+        ("Penrose, 1021 Great South Road", Some("1021"), "Otahuhu"),
+        ("1061 Great South Road, Penrose", Some("1061"), "Otahuhu"),
+        ("Great South Road, 1021, Penrose", Some("1021"), "Otahuhu"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let p = &v["features"][0]["properties"];
+        assert_eq!((p["housenumber"].as_str(), p["city"].as_str()), (number, Some(city)), "{q}: {v}");
+    }
+    // a town that shares a word with the street, and a postcode with its country
+    let mut b = Builder::new("at", text::country_langs("at"));
+    for (street, town, next) in [("Wiener Straße", "Wiener Neudorf", "Traiskirchen"), ("Triester Straße", "Wien", "Vösendorf")] {
+        for (city, postcode, first, lat) in [(town, "1230", 901, 48.10), (next, "2331", 1201, 48.099)] {
+            for i in 0..10u32 {
+                b.add(&tachyon::build::Place {
+                    kind: tachyon::build::Kind::House,
+                    street: street.into(),
+                    housenumber: (first + i).to_string(),
+                    city: city.into(),
+                    postcode: postcode.into(),
+                    cc: "at".into(),
+                    lon: if town == "Wien" { 16.3 } else { 16.5 },
+                    lat: lat - f64::from(i) * 0.00005,
+                    ..Default::default()
+                });
+            }
+            b.add(&tachyon::build::Place {
+                kind: tachyon::build::Kind::House,
+                street: street.into(),
+                housenumber: if first == 1201 { "1230" } else { "900" }.into(),
+                city: city.into(),
+                postcode: postcode.into(),
+                cc: "at".into(),
+                lon: if town == "Wien" { 16.3 } else { 16.5 },
+                lat,
+                ..Default::default()
+            });
+        }
+    }
+    std::fs::create_dir_all(dir.join("at")).unwrap();
+    b.finish(&dir.join("at/at.idx"), "test").unwrap();
+    let w = World::open(&dir.join("at/at.idx")).unwrap();
+    for (q, number, city) in [
+        ("Triester Straße, A-1230 Wien", None, "Wien"),
+        ("Triester Straße, AT-1230 Wien", None, "Wien"),
+        ("A-1230 Wien, Triester Straße", None, "Wien"),
+        ("Wiener Straße, 1230 Wiener Neudorf", None, "Wiener Neudorf"),
+        ("1230 Wiener Neudorf, Wiener Straße", None, "Wiener Neudorf"),
+        ("Wiener Straße 1205, 1230 Wiener Neudorf", Some("1205"), "Traiskirchen"),
+        ("Triester Straße 1205, A-1230 Wien", Some("1205"), "Vösendorf"),
+    ] {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let p = &v["features"][0]["properties"];
+        assert_eq!((p["housenumber"].as_str(), p["city"].as_str()), (number, Some(city)), "{q}: {v}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two numbers may be a house and a street that is being typed, or the name of an object: both are found.
+#[test]
+fn half_typed_numbered_streets_beside_names_of_two_numbers() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-half-typed", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for cc in ["us", "in"] {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        for i in 0..30u32 {
+            for (street, number) in [("11th Street", "7"), ("7th Street", "24"), ("South 8th Street", "12")] {
+                b.add(&Place {
+                    kind: Kind::House,
+                    street: street.into(),
+                    housenumber: number.into(),
+                    city: format!("Town{i}"),
+                    cc: cc.into(),
+                    lon: 77.0 + f64::from(i) * 0.1,
+                    lat: 28.0,
+                    ..Default::default()
+                });
+            }
+        }
+        b.add(&Place {
+            kind: Kind::Street,
+            names: vec!["52/2 Street".into()],
+            city: "Town5".into(),
+            cc: cc.into(),
+            lon: 78.0,
+            lat: 28.0,
+            ..Default::default()
+        });
+        for i in 0..12u32 {
+            b.add(&Place {
+                kind: Kind::House,
+                street: "2nd Street".into(),
+                housenumber: "52".into(),
+                city: format!("Town{i}"),
+                cc: cc.into(),
+                lon: 77.0 + f64::from(i) * 0.1,
+                lat: 28.1,
+                ..Default::default()
+            });
+        }
+        for (name, lon) in [
+            ("24/7 Fitness", 78.0),
+            ("7-11", 78.0),
+            ("7-11", 78.5),
+            ("7-11", 79.0),
+            ("7-11", 79.5),
+            ("Studio 11", 78.0),
+            ("11-11 Cafe", 78.0),
+        ] {
+            b.add(&Place {
+                kind: Kind::Poi,
+                key: "shop".into(),
+                value: "yes".into(),
+                names: vec![name.into()],
+                city: "Town5".into(),
+                cc: cc.into(),
+                lon,
+                lat: 28.0,
+                ..Default::default()
+            });
+        }
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+        let w = World::open(&dir.join(format!("{cc}.idx"))).unwrap();
+        let ask = |q: &str, at: Option<f64>, limit| {
+            let hits = w.search(&Query { q: q.into(), limit, typos: true, lon: at, lat: at.map(|_| 28.001), ..Default::default() });
+            let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+            let of = |f: &serde_json::Value| {
+                let p = &f["properties"];
+                p["name"].as_str().or(p["housenumber"].as_str()).unwrap_or_default().to_string()
+            };
+            v["features"].as_array().unwrap().iter().map(of).collect::<Vec<_>>()
+        };
+        for at in [None, Some(78.0)] {
+            for (q, name, house) in [("7 11", "7-11", "7"), ("24 7", "24/7 Fitness", "24")] {
+                let found = ask(q, at, 5);
+                assert_eq!(found[0], name, "{cc} {q} {at:?}: {found:?}");
+                assert!(found.iter().any(|f| f == house), "{cc} {q} {at:?}: {found:?}");
+                assert!(found.len() <= 5, "{cc} {q} {at:?}: {found:?}");
+                assert_eq!(ask(q, at, 1).len(), 1, "{cc} {q} {at:?}");
+            }
+        }
+        // (one "11" is not both numbers of "11 11"; a street may have such a name too)
+        assert_ne!(ask("11 11", Some(78.0), 5)[0], "Studio 11", "{cc}");
+        assert!(ask("52 2", None, 10).iter().take(2).any(|f| f == "52/2 Street"), "{cc}");
+        // at every key, also where a country has rules of its own for its house numbers
+        for q in ["12 South 8", "12 South 8t", "12 South 8th", "7 11t"] {
+            assert_eq!(ask(q, None, 5).first().map(String::as_str), q.split(' ').next(), "{cc} {q}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn bbox_only_finds_common_street_without_center() {
     // issue #23: a very common word ("Hauptstrasse", exceeding CAP_BYTES) with only bbox and no
@@ -1463,6 +1790,13 @@ fn american_registers_find_numbered_streets_states_and_postal_towns() {
         let p = &v["features"][0]["properties"];
         let got = ["street", "housenumber", "city", "state"].map(|k| p[k].as_str().unwrap_or(""));
         assert_eq!(got, [street, number, town, state], "{query}");
+    }
+    // while the street is typed, at every key
+    for q in ["3057 S 8", "3057 S 89", "3057 S 895", "3057 S 8950", "3057 S 8950 W", "825 303 W Jeff", "1426 1/2 Rhode"] {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let first = v["features"][0]["properties"]["housenumber"].as_str().unwrap_or_default();
+        assert!(!first.is_empty() && q.starts_with(first), "{q}: {v}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -6926,6 +7260,15 @@ fn us_numbered_ordinal_streets_and_match_level() {
     check_house("500 N 3rd St, Phoenix, AZ", "North 3rd Street", "500");
     check_house("746 St Marks Ave, Brooklyn", "Saint Marks Avenue", "746");
 
+    // while the street is typed, at every key
+    for q in ["746 52", "746 52n", "746 5", "120 W 4", "120 W 42", "120 West 42n", "1350 14", "1350 14t", "500 N 3", "500 N 3r"] {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let hn = q.split(' ').next();
+        let houses = v["features"].as_array().unwrap().iter().filter(|f| f["properties"]["housenumber"].as_str() == hn);
+        assert!(houses.count() > 0, "{q}: {v}");
+    }
+
     // A POI whose stored housenumber does not match the query must not claim match.level = "house"
     let q_miss = Query { q: "999 Brooklyn Deli, 11220".into(), limit: 1, typos: true, ..Default::default() };
     let hits_miss = w.search(&q_miss);
@@ -8098,6 +8441,196 @@ fn rural_streets_without_city_or_postcode_do_not_merge_country_wide() {
     let reg_south = rev(-92.5000, 36.8000, None);
     assert_eq!(reg_south["housenumber"].as_str(), Some("14"), "{reg_south}");
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A house of a street whose words are all common, near the edge of a map view of a degree: the view's `bbox` reaches
+/// further than the cells next to its centre.
+#[test]
+fn bbox_finds_common_words_far_from_the_center() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-bbox-far", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("us", text::country_langs("us"));
+    // "noble" is common as a county, "st" as the beginning of many words
+    for i in 0..17_000u32 {
+        let name: Vec<String> = (0..10).map(|k| format!("St{}", (i * 7 + k * 131) % 1_000 + 1_000)).collect();
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "shop".into(),
+            value: "yes".into(),
+            names: vec![name.join(" ")],
+            city: "Caldwell".into(),
+            county: "Noble".into(),
+            state: "Ohio".into(),
+            cc: "us".into(),
+            importance: 0.2,
+            lon: -81.5 + f64::from(i % 100) * 0.001,
+            lat: 39.7 + f64::from(i / 100) * 0.001,
+            ..Default::default()
+        });
+    }
+    // (street, longitude): in the middle of the view, at its edge and outside of it
+    for (street, lon) in [("Noble Road", -122.68), ("Noble Street", -122.30), ("Noble Street", -122.10)] {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            street: street.into(),
+            housenumber: "15510".into(),
+            city: "Vancouver".into(),
+            state: "Washington".into(),
+            cc: "us".into(),
+            lon,
+            lat: 45.70,
+            ..Default::default()
+        });
+    }
+    // a street that begins in the wide view below, most of it is east of it
+    for i in 0..30u32 {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            street: "Noble Street".into(),
+            housenumber: (700 + 2 * i).to_string(),
+            city: "Yakima".into(),
+            state: "Washington".into(),
+            cc: "us".into(),
+            lon: -120.502 + f64::from(i) * 0.002,
+            lat: 46.60,
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("us.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let bbox = Some([-123.18, 45.12, -122.18, 45.92]);
+    for at in [Some((-122.68, 45.52)), None] {
+        let p = Query {
+            q: "15510 Noble St".into(),
+            limit: 5,
+            typos: true,
+            bbox,
+            lon: at.map(|a| a.0),
+            lat: at.map(|a| a.1),
+            ..Default::default()
+        };
+        let hits = w.search(&p);
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let f = &v["features"][0];
+        assert_eq!(f["properties"]["street"].as_str(), Some("Noble Street"), "center {at:?}: {v}");
+        assert_eq!(f["properties"]["housenumber"].as_str(), Some("15510"), "center {at:?}: {v}");
+        assert_eq!(f["geometry"]["coordinates"][0].as_f64(), Some(-122.30), "center {at:?}: {v}");
+    }
+    // a view too wide to be walked cell by cell: the street's middle is outside of it, the house is not
+    let p = Query { q: "700 Noble St".into(), limit: 5, typos: true, bbox: Some([-127.0, 45.0, -120.5, 47.0]), ..Default::default() };
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&w.search(&p), "")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("700"), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same for a word of more entries than a search holds as a set ("Main Street"): the house is among the least
+/// important of them.
+#[test]
+fn bbox_finds_the_least_important_of_a_very_common_word() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-bbox-main", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("us", text::country_langs("us"));
+    for i in 0..61_000u32 {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "shop".into(),
+            value: "yes".into(),
+            names: vec!["Main Store".into()],
+            city: "Ottumwa".into(),
+            state: "Iowa".into(),
+            cc: "us".into(),
+            importance: 0.2,
+            lon: -92.4 + f64::from(i % 300) * 0.001,
+            lat: 41.0 + f64::from(i / 300) * 0.001,
+            ..Default::default()
+        });
+    }
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        street: "Main Street".into(),
+        housenumber: "21029".into(),
+        city: "Sammamish".into(),
+        state: "Washington".into(),
+        cc: "us".into(),
+        lon: -122.05,
+        lat: 47.62,
+        ..Default::default()
+    });
+    b.finish(&dir.join("us.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let p = Query {
+        q: "21029 Main Street".into(),
+        limit: 5,
+        typos: true,
+        bbox: Some([-122.83, 47.21, -121.83, 48.01]),
+        lon: Some(-122.33),
+        lat: Some(47.61),
+        ..Default::default()
+    };
+    let hits = w.search(&p);
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("21029"), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same in views across the antimeridian: a small one that is walked cell by cell, a wide one whose entries are
+/// looked up. The map's centre is on the one side, the house on the other.
+#[test]
+fn bbox_across_the_antimeridian_finds_common_words_far_from_the_center() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-bbox-180", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("fj", text::country_langs("fj"));
+    // "main" is common around the centre of the view and away from it
+    for i in 0..59_000u32 {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "shop".into(),
+            value: "yes".into(),
+            names: vec!["Main Store".into()],
+            city: "Suva".into(),
+            cc: "fj".into(),
+            importance: 0.2,
+            lon: if i < 1_000 { 179.70 } else { 177.0 } + f64::from(i % 300) * 0.0001,
+            lat: -18.0 + f64::from(i / 300) * 0.0001,
+            ..Default::default()
+        });
+    }
+    for (number, lon) in [("21029", -179.60), ("21031", 179.60)] {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            street: "Main Street".into(),
+            housenumber: number.into(),
+            city: "Taveuni".into(),
+            cc: "fj".into(),
+            lon,
+            lat: -17.0,
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("fj.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (west, east) in [(179.5, -179.5), (176.0, -176.0)] {
+        for at in [Some(179.71), Some(-179.95), None] {
+            for (number, inside) in [("21029", true), ("21031", true), ("21033", false)] {
+                let p = Query {
+                    q: format!("{number} Main Street"),
+                    limit: 5,
+                    typos: true,
+                    bbox: Some([west, -18.5, east, -16.5]),
+                    lon: at,
+                    lat: at.map(|_| -18.0),
+                    ..Default::default()
+                };
+                let v: serde_json::Value = serde_json::from_str(&w.photon_json(&w.search(&p), "")).unwrap();
+                let got = v["features"][0]["properties"]["housenumber"].as_str();
+                assert_eq!(got == Some(number), inside, "{number} in {west}..{east}, center {at:?}: {v}");
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 

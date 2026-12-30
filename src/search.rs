@@ -11,7 +11,7 @@
 //! word numbers alone, never by its text; entries are numbered by rank, so a word too common to gather in full
 //! gives its most important entries first, and the entries around the map's centre cell by cell.
 use crate::build::norm_num;
-use crate::format::{Masks, Shard, ATYPE, CELL, NONE, PFX_MIN_WORDS, UNIT};
+use crate::format::{Ent, Masks, Shard, ATYPE, CELL, NONE, PFX_MIN_WORDS, UNIT};
 use crate::memo::{Key, Memo};
 use crate::scan;
 use crate::stage::{self, Stage};
@@ -38,9 +38,24 @@ const WALK_BYTES: usize = 400_000;
 const SMALL_PLACE: usize = 6_000;
 /// How many entries a query looks at, at most: the most important ones, and those around the centre of the map.
 const MAX_CANDIDATES: usize = 6_000;
+/// A bounding box wider than this many cells is not walked: the entries of a word are looked up instead.
+const MAX_BOX_COLS: i32 = 512;
+/// The posting lists of a word that is met with every cell of a bounding box take at most this many bytes. What takes
+/// more is a few letters still being typed, or a kind of street.
+const MAX_BOX_WORD: usize = 64 * 1024;
+/// The same for a word of an address, typed in full.
+const MAX_BOX_STREET: usize = 512 * 1024;
+/// Looking up where an entry lies takes about as long as reading this many bytes of cells.
+const LOOK_BYTES: usize = 48;
 /// How much a word counts that names the county, state or country an object or a street lies in (a town or a
 /// part of a town: 0.7): "Kirchengasse 4, Bruck an der Leitha" is the street in the town, not in its county.
 const FAR_ROLE: f32 = 0.4;
+/// A street goes on under the name of the next town within this many metres of its last house there, when at least
+/// one of the two pieces is numbered from here on, not from its own beginning.
+const NEXT_TOWN: f64 = 2000.0;
+const NUMBERED_ON: u32 = 100;
+/// The pieces of a street in one town lie within this many metres of each other.
+const TOWN: f64 = 50_000.0;
 const MARKS: usize = 1 << 13;
 
 #[derive(Clone, Debug, Default)]
@@ -216,6 +231,24 @@ impl IdSet {
         self.slot(id).1
     }
 }
+/// The entries of a word of more than `SET_IDS` of them, one bit an entry (2 MB for the United States).
+struct Bits(Vec<u64>);
+impl Bits {
+    fn clear(&mut self, n_ents: u32) {
+        self.0.clear();
+        self.0.resize((n_ents as usize).div_ceil(64), 0);
+    }
+    #[inline(always)]
+    fn add(&mut self, id: u32) {
+        if let Some(w) = self.0.get_mut(id as usize >> 6) {
+            *w |= 1 << (id & 63);
+        }
+    }
+    #[inline(always)]
+    fn has(&self, id: u32) -> bool {
+        self.0.get(id as usize >> 6).is_some_and(|w| w >> (id & 63) & 1 != 0)
+    }
+}
 const ADM_CACHE: usize = 512;
 #[derive(Clone, Copy)]
 struct AdmMeta {
@@ -294,6 +327,7 @@ type PostcodeMap = std::collections::HashMap<u32, String, std::hash::BuildHasher
 struct Scratch {
     marks: Marks,
     set: IdSet,
+    bits: Bits,
     cands: Vec<u32>,
     near: Vec<u32>,
     /// (hit, name, kind, class tier)
@@ -308,6 +342,7 @@ impl Scratch {
         Scratch {
             marks: Marks::new(),
             set: IdSet::new(),
+            bits: Bits(Vec::new()),
             cands: Vec::with_capacity(2048),
             near: Vec::with_capacity(512),
             hits: Vec::with_capacity(256),
@@ -668,65 +703,116 @@ fn around_mega(
     });
 }
 
-/// Entries inside a bounding box (including antimeridian-crossing boxes where `b[0] > b[2]`):
-/// for boxes up to 256 grid cells, walk the cells directly and match against `set` (or accept cell
-/// entries up to a cap if `set` overflowed on a tiny box); for larger boxes, fall back to `around`
-/// at the map centre or box centre.
-fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, complete: bool, cands: &mut Vec<u32>) {
-    let x0 = ((b[0] * UNIT).floor() as i32).div_euclid(CELL);
-    let x1 = ((b[2] * UNIT).ceil() as i32).div_euclid(CELL);
-    let y0 = ((b[1] * UNIT).floor() as i32).div_euclid(CELL);
-    let y1 = ((b[3] * UNIT).ceil() as i32).div_euclid(CELL);
+/// Entries of `ex` inside a bounding box, which may cross the antimeridian (`b[0] > b[2]`). All of them count: the word
+/// is met with every cell of the box or, when that is less work, each of its entries is looked up (in a very wide box
+/// the `SET_IDS` most important). When more than `MAX_CANDIDATES` lie in the box, those nearest to its centre (or the
+/// map's) are taken. A word whose lists take more than `max_word` is only looked for around the centre or in a small
+/// box, by `set`: its most important entries, all of them if `complete`.
+#[allow(clippy::too_many_arguments)]
+fn in_bbox(
+    s: &Shard,
+    b: [f64; 4],
+    center: Option<(f64, f64)>,
+    ex: &Ex,
+    set: &IdSet,
+    complete: bool,
+    bits: &mut Bits,
+    max_word: usize,
+    cands: &mut Vec<u32>,
+) {
+    let cell = |v: f64| (v as i32).div_euclid(CELL);
+    let (west, east) = (cell((b[0] * UNIT).floor()), cell((b[2] * UNIT).ceil()));
+    let cy = [cell((b[1] * UNIT).floor()), cell((b[3] * UNIT).ceil())];
+    // (its columns: two spans across the antimeridian, else the second is empty)
     let wraps = b[0] > b[2];
-    let nx = if wraps { (18_000 - x0).max(0) as u64 + (x1 - (-18_000) + 1).max(0) as u64 } else { (x1 - x0 + 1).max(0) as u64 };
-    let ny = (y1 - y0 + 1).max(0) as u64;
-    let cells = nx.saturating_mul(ny);
-    if cells > 256 {
-        let default_center = if wraps {
-            let span = (180.0 - b[0]) + (b[2] + 180.0);
-            let mut mid_lon = b[0] + span * 0.5;
-            if mid_lon > 180.0 {
-                mid_lon -= 360.0;
-            }
-            (mid_lon, (b[1] + b[3]) * 0.5)
-        } else {
-            ((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5)
-        };
-        let (lon, lat) = center.unwrap_or(default_center);
-        around(s, lon, lat, set, 300, cands);
-        return;
-    }
-    let scan_all = !complete && cells <= 9;
-    let cap = if scan_all { 4000 } else { 1000 };
+    let cx = if wraps { [[west, 18_000], [-18_000, east]] } else { [[west, east], [0, -1]] };
+    let cols: i32 = cx.iter().map(|c| c[1] - c[0] + 1).sum();
+    let (lon, lat) = center.unwrap_or_else(|| {
+        let lon = (b[0] + b[2]) * 0.5;
+        (if !wraps { lon } else { lon + if lon > 0.0 { -180.0 } else { 180.0 } }, (b[1] + b[3]) * 0.5)
+    });
     let grid = s.grid_view();
-    let mut found = 0usize;
-    let mut visit_col = |cx: i32| -> bool {
-        grid.col_range(cx, y0, y1, |id| {
-            if found < cap && (scan_all || set.has(id)) {
-                cands.push(id);
-                found += 1;
+    if ex.bytes > max_word {
+        let cells = i64::from(cols) * i64::from(cy[1] - cy[0] + 1);
+        if cells > 256 {
+            around(s, lon, lat, set, 300, cands);
+            return;
+        }
+        // ("s": its lists take many megabytes. Of a few cells every entry is taken, scoring tells which have the word)
+        if !complete {
+            let all = cells <= 9;
+            let end = cands.len() + if all { 4000 } else { 1000 };
+            grid.walk_box(cx, cy, |id, _, _| {
+                if cands.len() < end && (all || set.has(id)) {
+                    cands.push(id);
+                }
+            });
+            return;
+        }
+    }
+    // (squared distance in cells, entry)
+    let (mx, my) = (crate::format::wrap_grid_x(cell(lon * UNIT)), cell(lat * UNIT));
+    let kx = lat.to_radians().cos();
+    let far = |x: [i32; 2], y: [i32; 2]| {
+        let around = |x: i32| (x - mx).abs().min(36_000 - (x - mx).abs());
+        let dx = if x[0] <= mx && mx <= x[1] { 0 } else { around(x[0]).min(around(x[1])) };
+        ((f64::from(dx) * kx).powi(2) + f64::from(my.clamp(y[0], y[1]) - my).powi(2)) as f32
+    };
+    let mut found: Vec<(f32, u32)> = Vec::new();
+    // (a posting takes a byte or two, as does an entry of a cell; a look at an entry costs as much as `LOOK_BYTES`)
+    let wide = cols > MAX_BOX_COLS;
+    if wide || ex.bytes * LOOK_BYTES < grid.box_bytes(cx, cy) {
+        let (post_off, post_data) = s.post_slices();
+        let hot = s.hot_view();
+        let mut looked = 0usize;
+        walk_names(post_off, post_data, ex, |id| {
+            let e = match &hot {
+                Some(h) => h.ent_hot(id, None).0,
+                None => s.ent(id),
+            };
+            // (a street lies in every cell from its first house to its last, not only in that of its middle)
+            let ext = if e.kind == 1 { s.street_ext(&e) } else { None };
+            let [w, n, e, so] = ext.unwrap_or([e.x, e.y, e.x, e.y]).map(|v| v.div_euclid(CELL));
+            let y = [so.max(cy[0]), n.min(cy[1])];
+            for c in cx {
+                let x = [w.max(c[0]), e.min(c[1])];
+                if x[0] <= x[1] && y[0] <= y[1] {
+                    found.push((far(x, y), id));
+                }
+            }
+            looked += 1;
+            // (a box that is not too wide takes longer to walk than all entries of the word take to look up)
+            !wide || looked < SET_IDS
+        });
+    } else if complete {
+        grid.walk_box(cx, cy, |id, x, y| {
+            if set.has(id) {
+                found.push((far([x, x], [y, y]), id));
             }
         });
-        found >= cap
-    };
-    if wraps {
-        for cx in x0..18_000 {
-            if visit_col(cx) {
-                return;
-            }
-        }
-        for cx in -18_000..=x1 {
-            if visit_col(cx) {
-                return;
-            }
-        }
     } else {
-        for cx in x0..=x1 {
-            if visit_col(cx) {
-                return;
+        let (post_off, post_data) = s.post_slices();
+        bits.clear(s.n_ents);
+        walk_names(post_off, post_data, ex, |id| {
+            bits.add(id);
+            true
+        });
+        grid.walk_box(cx, cy, |id, x, y| {
+            if bits.has(id) {
+                found.push((far([x, x], [y, y]), id));
             }
-        }
+        });
     }
+    if found.len() > MAX_CANDIDATES {
+        // (a street is in many cells: once, where it is nearest)
+        found.sort_unstable_by(|a, b| a.1.cmp(&b.1).then(a.0.total_cmp(&b.0)));
+        found.dedup_by_key(|f| f.1);
+    }
+    if found.len() > MAX_CANDIDATES {
+        found.select_nth_unstable_by(MAX_CANDIDATES, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        found.truncate(MAX_CANDIDATES);
+    }
+    cands.extend(found.iter().map(|f| f.1));
 }
 
 pub(crate) fn eq_norm_num(raw: &str, norm: &str) -> bool {
@@ -849,7 +935,20 @@ pub fn search_memo(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Ve
 /// no typo needed).
 pub fn search_typed(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
     let t = std::time::Instant::now();
-    let out = search_shard(s, shard, p, memo.filter(|m| m.enabled()));
+    let mut out = search_shard(s, shard, p, memo.filter(|m| m.enabled()));
+    let named = named_by_numbers(s, shard, p);
+    if !named.is_empty() {
+        out.0.retain(|x| named.iter().all(|h| (h.ent, h.num) != (x.ent, x.num)));
+        let top = out.0.first().map_or(0.0, |h| h.score);
+        out.0.splice(0..0, named.into_iter().map(|h| Hit { score: h.score.max(top + 0.01), ..h }));
+        out.0.truncate(p.limit);
+    }
+    if let Some(h) = house_in_next_town(s, shard, p, &out.0) {
+        // (it may be further down already, as the answer that lacks the town)
+        out.0.retain(|x| (x.ent, x.num) != (h.ent, h.num));
+        out.0.insert(0, h);
+        out.0.truncate(p.limit);
+    }
     stage::add(Stage::Shard, t);
     out
 }
@@ -1201,6 +1300,140 @@ fn strip_de_place_qualifiers(words: &mut Vec<&str>, after_comma_mask: &mut u32) 
     *after_comma_mask = new_mask;
 }
 
+/// The house asked for when the street in the town asked for comes first and lacks the number, but goes on under
+/// another town with it. The town people write is often not the one on the map: in Chicago the houses of a street
+/// are "Chicago" on one block and "Hyde Park Township" on the next. Streets that only share their name (the next
+/// village has a "Station Road" as well) each begin at 1, or lie apart.
+fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<Hit> {
+    let top = hits.first().filter(|h| !h.is_street_house())?;
+    let street = s.ent(top.ent);
+    if street.kind != 1 {
+        return None;
+    }
+    let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
+    let parsed = parse_of(&p.q, mode);
+    let mut buf = String::new();
+    let words = text::words(s.strs().get(street.name, &mut buf), s.effective_langs());
+    // A postcode is no house: a long number with its country ("A-1230"), beside other words than the street's ("Great
+    // South Road, 1061 Penrose"), or the postcode of an answer unless the street follows it ("1061 Great South Road").
+    let segs: Vec<(&str, Vec<String>)> = p.q.split([',', ';']).map(|seg| (seg, text::words(seg, s.effective_langs()))).collect();
+    let of_street = |seg: &[String]| words.iter().filter(|w| seg.contains(w)).count();
+    let most = segs.iter().map(|seg| of_street(&seg.1)).max().unwrap_or(0);
+    let is_postcode = |n: &(String, usize)| {
+        let with_country = |w: &str| w.split_once('-').is_some_and(|(c, pc)| c.chars().all(char::is_alphabetic) && norm_num(pc) == n.0);
+        let of_answer = |h: &Hit| {
+            let pc = s.ent(h.ent).postcode;
+            pc != NONE && s.str(pc).is_some_and(|pc| text::norm_postcode(&pc) == n.0)
+        };
+        if n.1 < 4 {
+            return false;
+        }
+        for (seg, seg_words) in &segs {
+            let is_num = |w: &str| norm_num(w) == n.0 || with_country(w);
+            let Some(at) = seg.split_whitespace().position(is_num) else { continue };
+            let street = most > 0 && of_street(seg_words) == most;
+            return seg.split_whitespace().any(with_country)
+                || (!street && seg_words.len() > 1)
+                || (!(street && at == 0) && hits.iter().any(of_answer));
+        }
+        false
+    };
+    let first = parsed.nums.iter().position(|n| n.1 > 0 && !is_postcode(n))?;
+    let num = &parsed.nums[first];
+    // (a number at the end may still be typed)
+    if first + 1 == parsed.nums.len() && norm_num(&p.q).ends_with(num.0.as_str()) {
+        return None;
+    }
+    let words: Vec<&str> = words.iter().take(MAX_WORDS).map(String::as_str).collect();
+    // ("Highway 101": the number is the street's name)
+    if words.is_empty() || words.contains(&num.0.as_str()) {
+        return None;
+    }
+    // (nothing says that a street without numbers is numbered on from anywhere)
+    let from_start = |e: &Ent<'_>| {
+        let mut n = u32::MAX;
+        s.nums(e, |_, h| {
+            n = n.min(h.n);
+            false
+        });
+        n < NUMBERED_ON || n == u32::MAX
+    };
+    // its pieces in the town: where each lies (west, north, east, south), and whether it begins at a low number. (Towns
+    // far apart share a name, and streets outside of any town have none)
+    let city = |e: &Ent<'_>| if e.adm == NONE { NONE } else { s.adm(e.adm).city };
+    let town = city(&street);
+    let same_town = |e: &Ent<'_>| town != NONE && city(e) == town && metres(street.lon(), street.lat(), e.lon(), e.lat()) < TOWN;
+    let own = hits.iter().filter(|h| s.ent_name(h.ent) == street.name).map(|h| (h.ent, s.ent(h.ent)));
+    let own = own.filter(|(id, e)| *id == top.ent || (e.kind == 1 && same_town(e)));
+    let own: Vec<([i32; 4], bool)> = own.map(|(_, e)| (e.ext.unwrap_or([e.x, e.y, e.x, e.y]), from_start(&e))).collect();
+    let all = own.iter().map(|o| o.0).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1]), a[2].max(b[2]), a[3].min(b[3])])?;
+    let [w, n, e, so] = all.map(|v| f64::from(v) / UNIT);
+    let dy = NEXT_TOWN / 110_540.0;
+    let dx = dy / n.abs().max(so.abs()).to_radians().cos().max(0.1);
+    let mut area = [w - dx, so - dy, e + dx, n + dy];
+    if let Some(mut b) = p.bbox {
+        // (of a box across the antimeridian the part on the street's side)
+        if b[0] > b[2] {
+            b[if w > 0.0 { 2 } else { 0 }] = 180f64.copysign(w);
+        }
+        area = [area[0].max(b[0]), area[1].max(b[1]), area[2].min(b[2]), area[3].min(b[3])];
+    }
+    if area[0] > area[2] || area[1] > area[3] {
+        return None;
+    }
+    let q = Query { q: p.q.clone(), limit: 20, bbox: Some(area), filter: p.filter.clone(), ..Default::default() };
+    // the number as the map may have it: of two words ("825 303"), which `run` reads in the United States only, or with
+    // its unit ("40/4")
+    let second = parsed.nums.get(first + 1).filter(|n| mode == text::PostcodeMode::Us && (1..=4).contains(&n.1));
+    let nums = &parsed.nums[first..first + 1 + usize::from(second.is_some())];
+    let two_words = second.map(|n| format!("{}{}", num.0, n.0));
+    let with_unit = parsed.unit.as_ref().map(|u| norm_num(&u.1));
+    let asked_for = |n: &str| [Some(&num.0), two_words.as_ref(), with_unit.as_ref()].into_iter().flatten().any(|q| eq_norm_num(n, q));
+    let (found, _, _) = SCRATCH.with(|m| run(s, shard, &q, mode, &words, nums, 0, false, false, true, None, &mut m.borrow_mut(), None));
+    let metres_to = |h: &Hit, b: &[i32; 4]| {
+        let near = (h.x.clamp(b[0].min(b[2]), b[2].max(b[0])), h.y.clamp(b[3].min(b[1]), b[1].max(b[3])));
+        metres(h.x as f64 / UNIT, h.y as f64 / UNIT, near.0 as f64 / UNIT, near.1 as f64 / UNIT)
+    };
+    let mut best: Option<(f64, Hit)> = None;
+    for h in found.iter().filter(|h| h.num != NONE && s.ent_name(h.ent) == street.name) {
+        let e = s.ent(h.ent);
+        if !s.num(&e, h.num).is_some_and(|n| asked_for(&n.0)) {
+            continue;
+        }
+        let from_one = from_start(&e);
+        let far = own.iter().filter(|o| !(from_one && o.1)).map(|o| metres_to(h, &o.0)).fold(f64::MAX, f64::min);
+        if far <= NEXT_TOWN && best.is_none_or(|b| far < b.0) {
+            best = Some((far, *h));
+        }
+    }
+    best.map(|(_, h)| Hit { score: top.score + 0.01, ..h })
+}
+
+/// "7 11", "24 7", "9 11" are read as a house and a street that is still being typed, but there are objects and
+/// streets of that name too: the best two that have both numbers in it.
+fn named_by_numbers(s: &Shard, shard: u16, p: &Query) -> Vec<Hit> {
+    let langs = s.effective_langs();
+    let words = words_of(&p.q, langs);
+    let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
+    if words.len() != 2 || !words.iter().flat_map(|w| w.bytes()).all(|b| b.is_ascii_digit()) || parse_of(&p.q, mode).text.is_empty() {
+        return Vec::new();
+    }
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let wide = Query { limit: p.limit.max(20), ..p.clone() };
+    let (mut hits, _, _) =
+        SCRATCH.with(|m| run(s, shard, &wide, mode, &words, &[], 0, false, false, true, None, &mut m.borrow_mut(), None));
+    let mut buf = String::new();
+    hits.retain(|h| {
+        // (`text::words` has a number once, however often it is in the name: "11-11")
+        let name = s.strs().get(s.ent_name(h.ent), &mut buf);
+        let times = |w: &str| name.split(|c: char| !c.is_alphanumeric()).filter(|n| *n == w).count();
+        let typed = |w: &str| words.iter().filter(|x| **x == w).count();
+        h.num == NONE && s.ent(h.ent).kind != 0 && words.iter().all(|w| times(w) >= typed(w))
+    });
+    hits.truncate(2);
+    hits
+}
+
 fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
     let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
     let out = search_shard_as(s, shard, p, memo, mode);
@@ -1215,7 +1448,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         return out;
     }
     let (read, read_plain) = (parse_of(&p.q, mode), parse_of(&p.q, text::PostcodeMode::Default));
-    if read.nums == read_plain.nums && read.text == read_plain.text {
+    if read.nums == read_plain.nums && read.text == read_plain.text && read.half_street_num == read_plain.half_street_num {
         return out;
     }
     // ("Calle 19 51, San José" is no. 51 of a numbered street; read as two numbers it is anything with one of them)
@@ -1256,6 +1489,7 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
     // letters, and how many of them are the leading number. A number inside a name ("国道266号", "US-101") is a
     // word of the text like any other.
     let parsed = parse_of(&p.q, mode);
+    last_text |= parsed.half_street_num;
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let preserve_last = last_text && !p.q.trim_end().ends_with('.');
     let (text, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);
@@ -1836,6 +2070,7 @@ fn run(
     adm_cache.reset();
     let m = &mut sc.marks;
     let set = &mut sc.set;
+    let bits = &mut sc.bits;
     let cands = &mut sc.cands;
     let near = &mut sc.near;
     let hits = &mut sc.hits;
@@ -2188,7 +2423,11 @@ fn run(
                 // or another city never hides an explicitly named outer-borough or remote address)
                 let want_num = !nums.is_empty();
                 if let Some(b) = p.bbox {
-                    in_bbox(s, b, p.lon.zip(p.lat), set, held < SET_IDS, near);
+                    // (the entries of a town named after the comma are gathered below)
+                    let in_town = exp[v].place_bytes <= 2 * COMMON_WALK && v < 32 && after_comma_mask & (1 << v) != 0;
+                    let unfinished = exp[u].range.0 < exp[u].range.1;
+                    let max_word = if want_num && !unfinished && !in_town { MAX_BOX_STREET } else { MAX_BOX_WORD };
+                    in_bbox(s, b, p.lon.zip(p.lat), &exp[u], set, held < SET_IDS, bits, max_word, near);
                 } else {
                     let near_before = near.len();
                     if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
@@ -2322,7 +2561,7 @@ fn run(
                 held < SET_IDS
             });
             if let Some(b) = p.bbox {
-                in_bbox(s, b, p.lon.zip(p.lat), set, held < SET_IDS, near);
+                in_bbox(s, b, p.lon.zip(p.lat), &exp[i], set, held < SET_IDS, bits, MAX_BOX_WORD, near);
             } else if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
                 around(s, lon, lat, set, if !nums.is_empty() { 1000 } else { 300 }, near);
             }
@@ -3749,6 +3988,7 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     let all = words_of(q_str, langs);
     let mut last_text = all.last().is_some_and(|w| !w.as_bytes()[0].is_ascii_digit());
     let parsed = parse_of(q_str, text::PostcodeMode::of(&s.meta.cc, q_str));
+    last_text |= parsed.half_street_num;
     let mut nums: Vec<(String, usize)> = parsed.nums.iter().take(32).cloned().collect();
     let preserve_last = last_text && !q_str.trim_end().ends_with('.');
     let (text_words, comma_word) = words_cached(&parsed.text, parsed.comma_at, langs, preserve_last);
