@@ -859,6 +859,9 @@ pub struct Parsed {
     /// `text` as a potential English numbered street, leaving it ambiguous with `<housenumber> <street_type>`
     /// during live autocomplete (#80)
     pub ambiguous_leading_num: bool,
+    /// the last word of `text` is the number of a street behind the house number, perhaps not yet typed in full
+    /// ("15333 128", "28120 SE 14t")
+    pub half_street_num: bool,
 }
 
 const KANJI_DIGITS: &str = "〇一二三四五六七八九";
@@ -1624,6 +1627,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
         let ends_comma = raw_seg.ends_with(',');
         let seg = raw_seg.trim_end_matches([',', ';']);
         let tokens: Vec<&str> = seg.split_whitespace().collect();
+        let at_end = std::ptr::eq(seg.as_bytes().as_ptr_range().end, q.as_bytes().as_ptr_range().end);
         let mut attach_letter = false;
         let mut attach_block = false;
         let mut seg_has_text = false;
@@ -1819,6 +1823,7 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                         }
                         let is_street_tok = s.chars().next().is_some_and(char::is_alphabetic)
                             || is_english_ordinal(s)
+                            || (at_end && !seg_has_text && j + 1 == tail.len() && is_half_street_num(s))
                             || (is_bare_street_num(s)
                                 && tail
                                     .get(j + 1)
@@ -1922,6 +1927,16 @@ pub fn parse_for(q: &str, mode: PostcodeMode) -> Parsed {
                     attach_letter = false;
                     attach_block = false;
                     continue;
+                }
+                // The same while it is being typed: a number at the end of the query right behind the house number, or
+                // behind that and a direction ("15333 128", "15333 128t", "28120 SE 14").
+                if at_end && idx + 1 == tokens.len() && out.nums.len() == 1 && is_half_street_num(ntok) {
+                    let dirs = out.text.split_whitespace().count();
+                    if last_hn_idx.is_some_and(|p| p + dirs + 1 == idx) && dirs <= 1 && out.text.split_whitespace().all(is_en_any_dir) {
+                        out.text.push_str(ntok);
+                        out.half_street_num = true;
+                        continue;
+                    }
                 }
                 // Bare (suffix-less) numbered street ("746 52 St", "123 West 42 Street Manhattan",
                 // "52 St, Brooklyn", "52 St 746", "W 42 St New York", "14 St NW", "350 S 400 E"):
@@ -2468,6 +2483,14 @@ pub fn ordinal_alt(w: &str, langs: u64) -> Option<String> {
 fn is_bare_street_num(s: &str) -> bool {
     let b = s.as_bytes();
     (1..=3).contains(&b.len()) && b[0] != b'0' && b.iter().all(u8::is_ascii_digit)
+}
+
+/// A number of up to three digits, alone or with the first letter of its ordinal ("128", "128t", "2n").
+fn is_half_street_num(s: &str) -> bool {
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    let (num, suffix) = s.split_at(digits);
+    is_bare_street_num(num)
+        && (suffix.is_empty() || num.parse().is_ok_and(|n| suffix.eq_ignore_ascii_case(&english_ordinal_suffix(n)[..1])))
 }
 
 fn is_en_numbered_street_kind(s: &str) -> bool {
@@ -3285,6 +3308,25 @@ mod tests {
         let p = parse("350 S 400 E, Salt Lake City");
         assert_eq!(p.nums, vec![("350".to_string(), 3)]);
         assert_eq!(words(&p.text, EN), vec!["s", "400", "e", "salt", "lake", "city"]);
+
+        // The street's number while it is being typed behind the house number
+        for (q, num, street) in [
+            ("15333 128", "15333", vec!["128"]),
+            ("15333 128t", "15333", vec!["128t"]),
+            ("15333 1", "15333", vec!["1"]),
+            ("28120 SE 2n", "28120", vec!["se", "2n"]),
+            ("350 S 40", "350", vec!["s", "40"]),
+            ("350 Northeast 4", "350", vec!["northeast", "4"]),
+        ] {
+            let p = parse(q);
+            assert_eq!(p.nums, vec![(num.to_string(), num.len())], "{q}");
+            assert_eq!(words(&p.text, EN), street, "{q}");
+            assert!(p.half_street_num, "{q}");
+        }
+        // not a letter of the house number, a postcode, a second number behind a street, or anything after a comma
+        for q in ["12 5b", "350 9810", "Hauptstraße 12 5", "Hauptstraße 12 e 5", "Main St 12, 5", "12-14", "128"] {
+            assert!(!parse(q).half_street_num, "{q}");
+        }
 
         // Prefix street names and European house numbers must never be mistaken for numbered streets
         let p = parse("746 St Marks Ave, Brooklyn");

@@ -6635,6 +6635,15 @@ fn us_numbered_ordinal_streets_and_match_level() {
     check_house("500 N 3rd St, Phoenix, AZ", "North 3rd Street", "500");
     check_house("746 St Marks Ave, Brooklyn", "Saint Marks Avenue", "746");
 
+    // while the street is typed, at every key
+    for q in ["746 52", "746 52n", "746 5", "120 W 4", "120 W 42", "120 West 42n", "1350 14", "1350 14t", "500 N 3", "500 N 3r"] {
+        let hits = w.search(&Query { q: q.into(), limit: 5, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let hn = q.split(' ').next();
+        let houses = v["features"].as_array().unwrap().iter().filter(|f| f["properties"]["housenumber"].as_str() == hn);
+        assert!(houses.count() > 0, "{q}: {v}");
+    }
+
     // A POI whose stored housenumber does not match the query must not claim match.level = "house"
     let q_miss = Query { q: "999 Brooklyn Deli, 11220".into(), limit: 1, typos: true, ..Default::default() };
     let hits_miss = w.search(&q_miss);
