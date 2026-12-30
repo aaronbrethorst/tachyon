@@ -45,6 +45,8 @@ const FAR_ROLE: f32 = 0.4;
 /// one of the two pieces is numbered from here on, not from its own beginning.
 const NEXT_TOWN: f64 = 2000.0;
 const NUMBERED_ON: u32 = 100;
+/// The pieces of a street in one town lie within this many metres of each other.
+const TOWN: f64 = 50_000.0;
 const MARKS: usize = 1 << 13;
 
 #[derive(Clone, Debug, Default)]
@@ -1140,7 +1142,7 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
     let parsed = parse_of(&p.q, text::PostcodeMode::from_cc(&s.meta.cc));
     let num = parsed.nums.first().filter(|n| n.1 > 0)?;
     // (a number at the end may still be typed)
-    if parsed.nums.len() == 1 && p.q.trim_end().ends_with(num.0.as_str()) {
+    if parsed.nums.len() == 1 && norm_num(&p.q).ends_with(num.0.as_str()) {
         return None;
     }
     let mut buf = String::new();
@@ -1150,18 +1152,23 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
     if words.is_empty() || words.contains(&num.0.as_str()) {
         return None;
     }
-    let first_num = |e: &Ent<'_>| {
+    // (nothing says that a street without numbers is numbered on from anywhere)
+    let from_start = |e: &Ent<'_>| {
         let mut n = u32::MAX;
         s.nums(e, |_, h| {
             n = n.min(h.n);
             false
         });
-        n
+        n < NUMBERED_ON || n == u32::MAX
     };
-    // its pieces in the town: where each lies (west, north, east, south), and whether it begins at a low number
+    // its pieces in the town: where each lies (west, north, east, south), and whether it begins at a low number. (Towns
+    // far apart share a name, and streets outside of any town have none)
     let city = |e: &Ent<'_>| if e.adm == NONE { NONE } else { s.adm(e.adm).city };
-    let own = hits.iter().filter(|h| s.ent_name(h.ent) == street.name).map(|h| s.ent(h.ent)).filter(|e| e.kind == 1 && city(e) == city(&street));
-    let own: Vec<([i32; 4], bool)> = own.map(|e| (e.ext.unwrap_or([e.x, e.y, e.x, e.y]), first_num(&e) < NUMBERED_ON)).collect();
+    let town = city(&street);
+    let same_town = |e: &Ent<'_>| town != NONE && city(e) == town && metres(street.lon(), street.lat(), e.lon(), e.lat()) < TOWN;
+    let own = hits.iter().filter(|h| s.ent_name(h.ent) == street.name).map(|h| (h.ent, s.ent(h.ent)));
+    let own = own.filter(|(id, e)| *id == top.ent || (e.kind == 1 && same_town(e)));
+    let own: Vec<([i32; 4], bool)> = own.map(|(_, e)| (e.ext.unwrap_or([e.x, e.y, e.x, e.y]), from_start(&e))).collect();
     let all = own.iter().map(|o| o.0).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1]), a[2].max(b[2]), a[3].min(b[3])])?;
     let [w, n, e, so] = all.map(|v| f64::from(v) / UNIT);
     let dy = NEXT_TOWN / 110_540.0;
@@ -1175,7 +1182,7 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
     }
     let q = Query { q: p.q.clone(), limit: 20, bbox: Some(area), filter: p.filter.clone(), ..Default::default() };
     let nums = std::slice::from_ref(num);
-    let (found, _, _) = SCRATCH.with(|m| run(s, shard, &q, &words, nums, 0, true, false, true, None, &mut m.borrow_mut(), None));
+    let (found, _, _) = SCRATCH.with(|m| run(s, shard, &q, &words, nums, 0, false, false, true, None, &mut m.borrow_mut(), None));
     let metres_to = |h: &Hit, b: &[i32; 4]| {
         let near = (h.x.clamp(b[0].min(b[2]), b[2].max(b[0])), h.y.clamp(b[3].min(b[1]), b[1].max(b[3])));
         metres(h.x as f64 / UNIT, h.y as f64 / UNIT, near.0 as f64 / UNIT, near.1 as f64 / UNIT)
@@ -1186,7 +1193,7 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
         if !s.num(&e, h.num).is_some_and(|n| eq_norm_num(&n.0, &num.0)) {
             continue;
         }
-        let from_one = first_num(&e) < NUMBERED_ON;
+        let from_one = from_start(&e);
         let far = own.iter().filter(|o| !(from_one && o.1)).map(|o| metres_to(h, &o.0)).fold(f64::MAX, f64::min);
         if far <= NEXT_TOWN && best.is_none_or(|b| far < b.0) {
             best = Some((far, *h));
