@@ -58,9 +58,36 @@ bash scripts/fetch-registers.sh registers overture:PT,IT,ES,FI
 bash scripts/fetch-registers.sh registers overture:all
 ```
 
-Each requested country is written to `registers/<cc>.ndjson.zst` in a single DuckDB S3 scan so `--register-dir` matches each file directly to its country shard.
+Each requested country is written to `registers/<cc>.ndjson.zst` in a single DuckDB S3 scan so `--register-dir` matches each file directly to its country shard. New Caledonia (`nc`) and French Polynesia (`pf`) belong to the French shard, as in OpenStreetMap: build `fr` with their files in the register directory.
 
-Overture labels some openly published registers `LicenseRef-Proprietary`. The export keeps four of them by dataset name: `ee/countrywide` (Estonian Land Board, CC0), `li/countrywide` (swisstopo, [open data terms](https://www.swisstopo.admin.ch/ogd-conditions), attribution), `rs/countrywide` (Republički geodetski zavod, [Serbian open data licence](https://data.gov.rs/sr/terms/), attribution) and `Stadfangaskrá` (HMS Iceland, guidelines on the reuse of public information, attribution). A country whose records are all filtered out gets no file, and the script prints a warning for it.
+Overture labels some openly published registers `LicenseRef-Proprietary`. The export keeps these by dataset name:
+
+| Dataset | Publisher | Terms |
+| --- | --- | --- |
+| `ee/countrywide` | Estonian Land Board | CC0 |
+| `au/countrywide` | Geoscape Australia (G-NAF) | Open G-NAF EULA (https://data.gov.au), attribution; the addresses may not be used to send mail unless each is verified by another source |
+| `li/countrywide` | swisstopo | [open data terms](https://www.swisstopo.admin.ch/ogd-conditions), attribution |
+| `rs/countrywide` | Republički geodetski zavod | [Serbian open data licence](https://data.gov.rs/sr/terms/), attribution |
+| `Stadfangaskrá` | HMS Iceland | guidelines on the reuse of public information, attribution |
+| `mx/countrywide` | INEGI | [terms of free use](https://www.inegi.org.mx/contenidos/inegi/doc/terminos_info.pdf), attribution |
+| `ca/countrywide` | Statistics Canada, National Address Register | [Statistics Canada Open Licence](https://www.statcan.gc.ca/en/reference/licence), attribution |
+| `uy/*/regionwide` | IDE Uruguay | [open data licence](https://catalogodatos.gub.uy/dataset/ide-direcciones-geograficas-del-uruguay), attribution |
+| `br/*/statewide` | IBGE, CNEFE | CC0 according to [Overture's list](https://docs.overturemaps.org/attribution/) |
+| `us/ms/statewide-west`, `us/ms/statewide-east` | MARIS, Mississippi | [no restrictions](https://maris.mississippi.edu/HTML/DATA/data_Cadastral/DataDisclaimer_2026.pdf) |
+| `us/ms/<county>` (21 counties) | MARIS and DeSoto County, Mississippi | no restrictions, as above |
+| `us/mn/statewide` | MnGeo, Minnesota | [any purpose, may be passed on](https://mn.gov/mngeo/gis-data-and-maps/disclaimer.jsp) |
+| `us/or/statewide` | Oregon GEOHub | [no release agreement required](https://geohub.oregon.gov/pages/terms-of-use) |
+| `us/ma/statewide` | MassGIS, Massachusetts | public domain according to OpenAddresses and [Overture's list](https://docs.overturemaps.org/attribution/) |
+| `us/co/statewide` | Governor's Office of Information Technology, Colorado | public domain according to OpenAddresses, "public data" in [Overture's list](https://docs.overturemaps.org/attribution/) |
+| `us/fl/palm_beach`, `us/fl/orange` | Palm Beach and Orange County, Florida | public domain by judicial decision, like the other counties of Florida |
+| `ca/yt/province` | Government of Yukon | [Open Government Licence - Yukon](https://open.yukon.ca/open-government-licence-yukon), attribution |
+| `us/ca/los_angeles` | Los Angeles County | [terms of use](https://egis-lacounty.hub.arcgis.com/pages/terms-of-use) |
+| `us/ny/city_of_new_york` | NYC Open Data | [no restrictions](https://www.nyc.gov/opendata/get-started/FAQs) |
+| `us/mi/oakland` | Oakland County, Michigan | open data terms on the dataset's page |
+
+Kent, Allegan and Muskegon County in Michigan (revocable terms) and Clay, Madison, Rankin and Simpson County in Mississippi (no terms found) stay out.
+
+A country whose records are all filtered out gets no file, and the script prints a warning for it.
 
 ### 2. Direct Official National Registers (auto-detected)
 
@@ -75,7 +102,7 @@ Overture labels some openly published registers `LicenseRef-Proprietary`. The ex
 | **NO** | Kartverket Matrikkelen Adresse | 2.4M | CSV, WGS84 / UTM33N | CC BY 4.0 | https://www.geonorge.no |
 | **US** | USDOT National Address Database (NAD) | 75M+ | CSV, WGS84 | Public Domain / CC0 | https://www.transportation.gov/gis/national-address-database |
 | **CA** | Statistics Canada ODA / National Address Register | 16M | CSV, WGS84 | Open Government Licence Canada | https://www.statcan.gc.ca |
-| **AU** | Geoscape G-NAF | 15.5M | PSV/CSV (`\|`/`,`), GDA94/WGS84 | Open EULA | https://data.gov.au |
+| **AU** | Geoscape G-NAF | 15.8M | PSV/CSV (`\|`/`,`) or Overture, GDA94/WGS84 | Open G-NAF EULA (attribution, no unverified mailing) | https://data.gov.au |
 | **NZ** | Toitu Te Whenua LINZ NZ Street Addresses | 2.3M | CSV (WGS84 or WKT `POINT`), NZGD2000 | CC BY 4.0 | https://data.linz.govt.nz |
 | **CZ** | CUZK RUIAN Adresni mista | 2.9M | CSV, S-JTSK `EPSG:5514` / WGS84 | Open Data | https://vdp.cuzk.cz |
 | **PL** | GUGiK PRG (Panstwowy Rejestr Granic) | 8.5M | CSV / GeoJSON, PUWG 1992 `EPSG:2180` / WGS84 | Open Data | https://www.geoportal.gov.pl |
