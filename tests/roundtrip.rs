@@ -1335,7 +1335,36 @@ fn half_typed_numbered_streets_beside_names_of_two_numbers() {
                 });
             }
         }
-        for (name, lon) in [("24/7 Fitness", 78.0), ("7-11", 78.0), ("7-11", 78.5), ("7-11", 79.0), ("7-11", 79.5)] {
+        b.add(&Place {
+            kind: Kind::Street,
+            names: vec!["52/2 Street".into()],
+            city: "Town5".into(),
+            cc: cc.into(),
+            lon: 78.0,
+            lat: 28.0,
+            ..Default::default()
+        });
+        for i in 0..12u32 {
+            b.add(&Place {
+                kind: Kind::House,
+                street: "2nd Street".into(),
+                housenumber: "52".into(),
+                city: format!("Town{i}"),
+                cc: cc.into(),
+                lon: 77.0 + f64::from(i) * 0.1,
+                lat: 28.1,
+                ..Default::default()
+            });
+        }
+        for (name, lon) in [
+            ("24/7 Fitness", 78.0),
+            ("7-11", 78.0),
+            ("7-11", 78.5),
+            ("7-11", 79.0),
+            ("7-11", 79.5),
+            ("Studio 11", 78.0),
+            ("11-11 Cafe", 78.0),
+        ] {
             b.add(&Place {
                 kind: Kind::Poi,
                 key: "shop".into(),
@@ -1368,6 +1397,9 @@ fn half_typed_numbered_streets_beside_names_of_two_numbers() {
                 assert_eq!(ask(q, at, 1).len(), 1, "{cc} {q} {at:?}");
             }
         }
+        // (one "11" is not both numbers of "11 11"; a street may have such a name too)
+        assert_ne!(ask("11 11", Some(78.0), 5)[0], "Studio 11", "{cc}");
+        assert!(ask("52 2", None, 10).iter().take(2).any(|f| f == "52/2 Street"), "{cc}");
         // at every key, also where a country has rules of its own for its house numbers
         for q in ["12 South 8", "12 South 8t", "12 South 8th", "7 11t"] {
             assert_eq!(ask(q, None, 5).first().map(String::as_str), q.split(' ').next(), "{cc} {q}");
