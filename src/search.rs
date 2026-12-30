@@ -942,6 +942,13 @@ pub fn search_typed(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (V
         out.0.insert(0, h);
         out.0.truncate(p.limit);
     }
+    let named = named_by_numbers(s, shard, p);
+    if !named.is_empty() {
+        out.0.retain(|x| named.iter().all(|h| h.ent != x.ent));
+        let top = out.0.first().map_or(0.0, |h| h.score);
+        out.0.splice(0..0, named.into_iter().map(|h| Hit { score: h.score.max(top + 0.01), ..h }));
+        out.0.truncate(p.limit);
+    }
     stage::add(Stage::Shard, t);
     out
 }
@@ -1393,6 +1400,26 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
         }
     }
     best.map(|(_, h)| Hit { score: top.score + 0.01, ..h })
+/// "7 11", "24 7", "9 11" are read as a house and a street that is still being typed, but there are objects of that
+/// name too: the best two that have both numbers in it.
+fn named_by_numbers(s: &Shard, shard: u16, p: &Query) -> Vec<Hit> {
+    let langs = s.effective_langs();
+    let words = words_of(&p.q, langs);
+    let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
+    if words.len() != 2 || !words.iter().flat_map(|w| w.bytes()).all(|b| b.is_ascii_digit()) || parse_of(&p.q, mode).text.is_empty() {
+        return Vec::new();
+    }
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let wide = Query { limit: p.limit.max(20), ..p.clone() };
+    let (mut hits, _, _) =
+        SCRATCH.with(|m| run(s, shard, &wide, mode, &words, &[], 0, false, false, true, None, &mut m.borrow_mut(), None));
+    let mut buf = String::new();
+    hits.retain(|h| {
+        let name = text::words(s.strs().get(s.ent_name(h.ent), &mut buf), langs);
+        s.ent(h.ent).kind == 2 && words.iter().all(|w| name.iter().any(|n| n == w))
+    });
+    hits.truncate(2);
+    hits
 }
 
 fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<Hit>, bool, bool) {
@@ -1409,7 +1436,7 @@ fn search_shard(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>) -> (Vec<H
         return out;
     }
     let (read, read_plain) = (parse_of(&p.q, mode), parse_of(&p.q, text::PostcodeMode::Default));
-    if read.nums == read_plain.nums && read.text == read_plain.text {
+    if read.nums == read_plain.nums && read.text == read_plain.text && read.half_street_num == read_plain.half_street_num {
         return out;
     }
     // ("Calle 19 51, San José" is no. 51 of a numbered street; read as two numbers it is anything with one of them)

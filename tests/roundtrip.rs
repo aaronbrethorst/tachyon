@@ -1193,6 +1193,39 @@ fn house_under_the_next_town_by_any_form_of_its_number() {
                 cc: cc.into(),
                 lon,
                 lat,
+/// Two numbers may be a house and a street that is being typed, or the name of an object: both are found.
+#[test]
+fn half_typed_numbered_streets_beside_names_of_two_numbers() {
+    use tachyon::build::{Kind, Place};
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-half-typed", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for cc in ["us", "in"] {
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        for i in 0..30u32 {
+            for (street, number) in [("11th Street", "7"), ("7th Street", "24"), ("South 8th Street", "12")] {
+                b.add(&Place {
+                    kind: Kind::House,
+                    street: street.into(),
+                    housenumber: number.into(),
+                    city: format!("Town{i}"),
+                    cc: cc.into(),
+                    lon: 77.0 + f64::from(i) * 0.1,
+                    lat: 28.0,
+                    ..Default::default()
+                });
+            }
+        }
+        for (name, lon) in [("24/7 Fitness", 78.0), ("7-11", 78.0), ("7-11", 78.5), ("7-11", 79.0), ("7-11", 79.5)] {
+            b.add(&Place {
+                kind: Kind::Poi,
+                key: "shop".into(),
+                value: "yes".into(),
+                names: vec![name.into()],
+                city: "Town5".into(),
+                cc: cc.into(),
+                lon,
+                lat: 28.0,
                 ..Default::default()
             });
         }
@@ -1206,6 +1239,28 @@ fn house_under_the_next_town_by_any_form_of_its_number() {
                 let p = &v["features"][0]["properties"];
                 assert_eq!((p["housenumber"].as_str(), p["city"].as_str()), (Some(asked), Some("Berhampore")), "{cc} {q} {bbox:?}: {v}");
             }
+        }
+        let ask = |q: &str, at: Option<f64>, limit| {
+            let hits = w.search(&Query { q: q.into(), limit, typos: true, lon: at, lat: at.map(|_| 28.001), ..Default::default() });
+            let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+            let of = |f: &serde_json::Value| {
+                let p = &f["properties"];
+                p["name"].as_str().or(p["housenumber"].as_str()).unwrap_or_default().to_string()
+            };
+            v["features"].as_array().unwrap().iter().map(of).collect::<Vec<_>>()
+        };
+        for at in [None, Some(78.0)] {
+            for (q, name, house) in [("7 11", "7-11", "7"), ("24 7", "24/7 Fitness", "24")] {
+                let found = ask(q, at, 5);
+                assert_eq!(found[0], name, "{cc} {q} {at:?}: {found:?}");
+                assert!(found.iter().any(|f| f == house), "{cc} {q} {at:?}: {found:?}");
+                assert!(found.len() <= 5, "{cc} {q} {at:?}: {found:?}");
+                assert_eq!(ask(q, at, 1).len(), 1, "{cc} {q} {at:?}");
+            }
+        }
+        // at every key, also where a country has rules of its own for its house numbers
+        for q in ["12 South 8", "12 South 8t", "12 South 8th", "7 11t"] {
+            assert_eq!(ask(q, None, 5).first().map(String::as_str), q.split(' ').next(), "{cc} {q}");
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
