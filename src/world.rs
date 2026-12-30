@@ -835,8 +835,13 @@ impl World {
                             s.may_have_word(st) && if k + 1 == n { s.may_have_prefix(sf) } else { s.may_have_word(sf) }
                         }))
                     || crate::text::directional_alts(w, langs).iter().any(|&alt| s.may_have_word(alt))
-                    || crate::text::uk_latin_to_translit(w, langs)
-                        .is_some_and(|alt| if k + 1 == n { s.may_have_prefix(&alt) } else { s.may_have_word(&alt) })
+                    || crate::text::uk_latin_to_translit(w, langs).is_some_and(|alt| {
+                        if k + 1 == n {
+                            s.may_have_prefix(&alt)
+                        } else {
+                            s.may_have_word(&alt)
+                        }
+                    })
                     || (k + 1 == n
                         && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| s.may_have_word(&alt)) || {
                             let st = crate::text::synonym_of(w, syn);
@@ -1022,8 +1027,13 @@ impl World {
                 (if k + 1 == n && preserve_last { s.may_have_prefix(w) } else { s.may_have_word(w) })
                     || crate::text::split_suffix(w, langs).is_some_and(|(st, sf)| s.may_have_word(st) && s.may_have_word(sf))
                     || crate::text::directional_alts(w, langs).iter().any(|&alt| s.may_have_word(alt))
-                    || crate::text::uk_latin_to_translit(w, langs)
-                        .is_some_and(|alt| if k + 1 == n && preserve_last { s.may_have_prefix(&alt) } else { s.may_have_word(&alt) })
+                    || crate::text::uk_latin_to_translit(w, langs).is_some_and(|alt| {
+                        if k + 1 == n && preserve_last {
+                            s.may_have_prefix(&alt)
+                        } else {
+                            s.may_have_word(&alt)
+                        }
+                    })
                     || (k + 1 == n
                         && (crate::text::short_abbr_expansion(w, langs).is_some_and(|alt| s.may_have_word(&alt)) || {
                             let st = crate::text::synonym_of(w, syn);

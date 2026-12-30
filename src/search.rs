@@ -678,11 +678,7 @@ fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, comp
     let y0 = ((b[1] * UNIT).floor() as i32).div_euclid(CELL);
     let y1 = ((b[3] * UNIT).ceil() as i32).div_euclid(CELL);
     let wraps = b[0] > b[2];
-    let nx = if wraps {
-        (18_000 - x0).max(0) as u64 + (x1 - (-18_000) + 1).max(0) as u64
-    } else {
-        (x1 - x0 + 1).max(0) as u64
-    };
+    let nx = if wraps { (18_000 - x0).max(0) as u64 + (x1 - (-18_000) + 1).max(0) as u64 } else { (x1 - x0 + 1).max(0) as u64 };
     let ny = (y1 - y0 + 1).max(0) as u64;
     let cells = nx.saturating_mul(ny);
     if cells > 256 {
@@ -1311,7 +1307,8 @@ fn search_shard_as(s: &Shard, shard: u16, p: &Query, memo: Option<&Memo>, mode: 
         // Most queries are spelled right. From two words on, the words are first taken as typed; only when no
         // entry has all of them are typos and sounds tried.
         if words.len() >= 2 && p.typos {
-            let (mut hits, full, kind_full) = run(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, false, true, None, sc, memo);
+            let (mut hits, full, kind_full) =
+                run(s, shard, p, mode, &words, &nums, after_comma_mask, last_text, false, true, None, sc, memo);
             let is_unfound_pc_house = |hs: &[Hit]| {
                 nums.len() >= 2
                     && hs.first().is_some_and(|h| {
@@ -1484,7 +1481,8 @@ fn without_words(
                 kept.push(w);
             }
             let spare = n / 2 - out;
-            let (hits, _, _) = run(s, shard, p, mode, &kept, nums, mask, last_text && !left_out(n - 1), false, false, Some(spare), sc, memo);
+            let (hits, _, _) =
+                run(s, shard, p, mode, &kept, nums, mask, last_text && !left_out(n - 1), false, false, Some(spare), sc, memo);
             scored += sc.cands.len();
             if !hits.is_empty() {
                 let penalised = hits.into_iter().map(|mut h| {
@@ -3200,9 +3198,8 @@ fn run(
             let typing = !last_text && !p.interpolate && k == nums.len() - 1;
             // (no country of `PostcodeMode::Asia` but Brunei has a letter in its postcodes, "BE2319";
             // Caribbean island postcodes like "KY1-1601", "BB18075", "SN 02" are postcodes too)
-            let is_brunei_pc = q.len() == 6
-                && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic)
-                && q.as_bytes()[2..].iter().all(u8::is_ascii_digit);
+            let is_brunei_pc =
+                q.len() == 6 && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic) && q.as_bytes()[2..].iter().all(u8::is_ascii_digit);
             let lettered_house = (asia || han) && !is_brunei_pc && !crate::caribbean::is_norm_island_postcode(q, &s.meta.cc);
             if digits == 0 && !lettered_house && !text::is_house_number_in(q, &s.meta.cc) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
                 // Country-shaped postcode (`text::parse_for` gives it no leading digits). A house number is never
@@ -4004,9 +4001,8 @@ pub fn explain_hit(s: &Shard, p: &Query, hit: &Hit) -> HitDebug {
     for (k, (q, digits)) in nums.iter().enumerate() {
         let digits = *digits;
         let typing = !last_text && !p.interpolate && k + 1 == nums.len();
-        let is_brunei_pc = q.len() == 6
-            && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic)
-            && q.as_bytes()[2..].iter().all(u8::is_ascii_digit);
+        let is_brunei_pc =
+            q.len() == 6 && q.as_bytes()[..2].iter().all(u8::is_ascii_alphabetic) && q.as_bytes()[2..].iter().all(u8::is_ascii_digit);
         let lettered_house = explain_asia_han && !is_brunei_pc && !crate::caribbean::is_norm_island_postcode(q, &s.meta.cc);
         if digits == 0 && !lettered_house && !text::is_house_number_in(q, &s.meta.cc) && !(s.meta.cc == "mx" && text::is_mx_sn(q)) {
             if !postcode.is_empty() {
