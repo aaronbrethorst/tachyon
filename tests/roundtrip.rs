@@ -1369,6 +1369,166 @@ fn reverse_layer_address_returns_all_house_numbers_without_pois_or_keep_cap() {
 }
 
 #[test]
+fn american_registers_find_numbered_streets_states_and_postal_towns() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-americas", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // (street, number, postcode, postal town, [state, town]), a few hundred metres apart
+    type Row = (&'static str, &'static str, &'static str, &'static str, &'static str);
+    let us: &[Row] = &[
+        ("AVE C", "7006", "77011", "null", r#"["TX","HOUSTON"]"#),
+        ("AVENUE C", "12", "77587", "null", r#"["TX","SOUTH HOUSTON"]"#),
+        ("Calderwood Highway", "3433", "37801", r#""Maryville""#, r#"["TN",null]"#),
+        ("Garden Circle", "2337", "72104", r#""Malvern""#, r#"["AR",null]"#),
+        ("Main Street", "5", "", "null", r#"["NE","Arlington"]"#),
+        ("Main Street", "5", "", "null", r#"["TX","Arlington"]"#),
+        ("ROAD 4200", "1948", "", "null", r#"["NE","Oak"]"#),
+        ("ROAD 1948", "4200", "", "null", r#"["NE","Oak"]"#),
+        ("ROAD 6480", "411", "", "null", r#"["NM","Farmington"]"#),
+        ("Crystal Drive", "N9602", "", "null", r#"["WI","Village of Harrison"]"#),
+        ("Oakland Drive", "N162W19361", "", "null", r#"["WI","Village of Jackson"]"#),
+        ("M Street Northwest", "428", "", "null", r#"["DC","Washington"]"#),
+        ("Q Street Northwest", "428", "", "null", r#"["DC","Washington"]"#),
+        ("Rhode Island Avenue Northwest", "1426 1/2", "", "null", r#"["DC","Washington"]"#),
+        ("South 8950 West", "3057", "", "null", r#"["UT","Magna"]"#),
+        ("South 2700 West", "3057", "", "null", r#"["UT","Magna"]"#),
+        ("West Jefferson Street", "825", "", "null", r#"["IL","Springfield"]"#),
+        ("West Jefferson Street", "825 303", "", "null", r#"["IL","Springfield"]"#),
+        ("Elizabeth Avenue", "3S 544", "", "null", r#"["IL","Warrenville"]"#),
+    ];
+    let mx: &[Row] = &[
+        ("CALLE 42", "480", "97000", "null", r#"["Yucatán","Mérida"]"#),
+        ("CALLE 480", "42", "97000", "null", r#"["Yucatán","Mérida"]"#),
+        ("CALLE 27-D DIAGONAL", "416", "97143", "null", r#"["Yucatán","Mérida"]"#),
+        ("CALLE 33 DIAGONAL", "416", "97143", "null", r#"["Yucatán","Mérida"]"#),
+        ("CALLE ATUEL", "MZ 114 LOTE 36", "09360", "null", r#"["Ciudad de México","Iztapalapa"]"#),
+        ("CALLE CARACOL", "128", "40880", "null", r#"["Guerrero","Zihuatanejo de Azueta"]"#),
+    ];
+    let co: &[Row] = &[
+        ("KR 7", "15 90", "", "null", r#"["NAR","Ipiales"]"#),
+        ("CL 7", "15 90", "", "null", r#"["NAR","Ipiales"]"#),
+        ("CL 11A", "8 42", "", "null", r#"["NAR","Ipiales"]"#),
+        ("CL 38", "29 CA 12", "", "null", r#"["NAR","Ipiales"]"#),
+        ("CL 38", "29 12", "", "null", r#"["NAR","Ipiales"]"#),
+    ];
+    for (cc, lon0, lat, rows) in [("us", -95.0, 35.0, us), ("mx", -89.6, 20.9, mx), ("co", -77.6, 0.86, co)] {
+        let text: String = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (street, number, pc, postal, levels))| {
+                format!(
+                    "{{\"type\":\"Feature\",\"geometry\":{{\"type\":\"Point\",\"coordinates\":[{},{lat}]}},\"properties\":{{\"country\":\"{}\",\
+                     \"street\":\"{street}\",\"number\":\"{number}\",\"postcode\":\"{pc}\",\"postal_city\":{postal},\"address_levels\":{levels}}}}}\n",
+                    lon0 + i as f64 * 0.02,
+                    cc.to_uppercase()
+                )
+            })
+            .collect();
+        let path = dir.join(format!("{cc}.ndjson"));
+        std::fs::write(&path, text).unwrap();
+        let mut b = Builder::new(cc, text::country_langs(cc));
+        tachyon::register::read_into(&path, cc, &mut b).unwrap();
+        b.finish_registers();
+        b.finish(&dir.join(format!("{cc}.idx")), "test").unwrap();
+    }
+    let w = World::open(&dir).unwrap();
+    for (query, street, number, town, state) in [
+        ("7006 Ave C, Houston, TX", "AVE C", "7006", "HOUSTON", "Texas"),
+        ("3433 Calderwood Hwy, Maryville, TN", "Calderwood Highway", "3433", "Maryville", "Tennessee"),
+        ("2337 Garden Cir, Malvern, AR 72104", "Garden Circle", "2337", "Malvern", "Arkansas"),
+        ("5 Main St, Arlington, TX", "Main Street", "5", "Arlington", "Texas"),
+        ("5 Main St, Arlington, Nebraska", "Main Street", "5", "Arlington", "Nebraska"),
+        ("1948 Road 4200, Oak, NE", "ROAD 4200", "1948", "Oak", "Nebraska"),
+        ("411 Road 6480, Farmington, NM", "ROAD 6480", "411", "Farmington", "New Mexico"),
+        ("N9602 Crystal Dr, Village of Harrison, WI", "Crystal Drive", "N9602", "Village of Harrison", "Wisconsin"),
+        ("N162W19361 Oakland Drive, Jackson, WI", "Oakland Drive", "N162W19361", "Village of Jackson", "Wisconsin"),
+        ("428 M St NW, Washington, DC", "M Street Northwest", "428", "Washington", "District of Columbia"),
+        ("1426 1/2 Rhode Island Ave NW, Washington, DC", "Rhode Island Avenue Northwest", "1426 1/2", "Washington", "District of Columbia"),
+        ("3057 S 8950 W, Magna, UT", "South 8950 West", "3057", "Magna", "Utah"),
+        ("825 303 W Jefferson St, Springfield, IL", "West Jefferson Street", "825 303", "Springfield", "Illinois"),
+        ("825 W Jefferson St, Springfield, IL", "West Jefferson Street", "825", "Springfield", "Illinois"),
+        ("3S 544 Elizabeth Ave, Warrenville, IL", "Elizabeth Avenue", "3S 544", "Warrenville", "Illinois"),
+        ("Calle 42 480, 97000 Mérida", "CALLE 42", "480", "Mérida", "Yucatán"),
+        ("Calle 480 42, Mérida, Yucatán", "CALLE 480", "42", "Mérida", "Yucatán"),
+        ("Calle 27-D Diagonal 416, 97143 Mérida", "CALLE 27-D DIAGONAL", "416", "Mérida", "Yucatán"),
+        ("Calle Atuel Mz. 114 Lt. 36, 09360 Iztapalapa", "CALLE ATUEL", "MZ 114 LOTE 36", "Iztapalapa", "Ciudad de México"),
+        ("C. Caracol 128, 40880 Zihuatanejo de Azueta", "CALLE CARACOL", "128", "Zihuatanejo de Azueta", "Guerrero"),
+        ("Carrera 7 # 15-90, Ipiales, Nariño", "Carrera 7", "15 90", "Ipiales", "Nariño"),
+        ("Cra. 7 #15-90, Ipiales", "Carrera 7", "15 90", "Ipiales", "Nariño"),
+        ("Calle 38 # 29 CA 12, Ipiales", "Calle 38", "29 CA 12", "Ipiales", "Nariño"),
+        ("Calle 11A # 8-42, Ipiales", "Calle 11A", "8 42", "Ipiales", "Nariño"),
+    ] {
+        let hits = w.search(&Query { q: query.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        let got = ["street", "housenumber", "city", "state"].map(|k| p[k].as_str().unwrap_or(""));
+        assert_eq!(got, [street, number, town, state], "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn argentine_streets_get_the_province_and_chilean_zeros_count() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-ar-cl", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let house = |cc: &str, street: &str, number: &str, city: &str, county: &str, state: &str, lon: f64| tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        street: street.into(),
+        housenumber: number.into(),
+        city: city.into(),
+        county: county.into(),
+        state: state.into(),
+        cc: cc.into(),
+        lon,
+        lat: -53.8,
+        ..Default::default()
+    };
+    // one object of Río Grande names the province, the street does not
+    let mut b = Builder::new("ar", text::country_langs("ar"));
+    b.add(&house("ar", "Avenida Belgrano", "10", "Río Grande", "Departamento Río Grande", "Tierra del Fuego", -67.70));
+    b.add(&house("ar", "Cabo Domingo", "748", "Río Grande", "Departamento Río Grande", "", -67.72));
+    b.finish(&dir.join("ar.idx"), "test").unwrap();
+    // 355 and 0355 are two houses, on the two sides of the street's origin
+    let mut b = Builder::new("cl", text::country_langs("cl"));
+    b.add(&house("cl", "Rio Maullin", "355", "Linares", "Linares", "Maule", -71.60));
+    b.add(&house("cl", "Rio Maullin", "0355", "Linares", "Linares", "Maule", -71.61));
+    b.add(&house("cl", "Rio Maullin", "0673", "Linares", "Linares", "Maule", -71.62));
+    b.finish(&dir.join("cl.idx"), "test").unwrap();
+    // the road to Mocoa has the town in another of its names, and is still "Carrera 9" there
+    let mut b = Builder::new("co", text::country_langs("co"));
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::Street,
+        key: "highway".into(),
+        value: "trunk".into(),
+        names: vec!["Carrera 9".into(), "Pasto - Mocoa".into()],
+        city: "Mocoa".into(),
+        state: "Putumayo".into(),
+        cc: "co".into(),
+        lon: -76.64,
+        lat: 1.15,
+        ..Default::default()
+    });
+    b.add(&tachyon::build::Place { lat: 1.15, ..house("co", "Carrera 9", "9 14", "Mocoa", "", "Putumayo", -76.64) });
+    b.finish(&dir.join("co.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    for (query, number, state) in [
+        ("Carrera 9 # 9-14, Mocoa, Putumayo", "9 14", "Putumayo"),
+        ("Cabo Domingo 748, Río Grande, Tierra del Fuego", "748", "Tierra del Fuego"),
+        ("Rio Maullin 355, Linares, Maule", "355", "Maule"),
+        ("Rio Maullin 0355, Linares, Maule", "0355", "Maule"),
+        ("Rio Maullin 673, Linares, Maule", "0673", "Maule"),
+    ] {
+        let hits = w.search(&Query { q: query.into(), limit: 1, typos: true, ..Default::default() });
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "en")).unwrap();
+        let p = &v["features"][0]["properties"];
+        let got = ["housenumber", "state"].map(|k| p[k].as_str().unwrap_or(""));
+        assert_eq!(got, [number, state], "{query}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn us_register_state_without_a_town_is_not_the_city() {
     // issue #84: Overture's US rows are [state, town] and the town is often null
     let dir = std::env::temp_dir().join(format!("tachyon-test-{}-us-state-no-town", std::process::id()));
@@ -1437,10 +1597,10 @@ fn us_register_state_without_a_town_is_not_the_city() {
     };
     let pair = |city: &str, state: &str| (city.to_string(), state.to_string());
     assert_eq!(at(-78.0739, 35.4306), pair("", "North Carolina"), "the map's state name wins over the code");
-    assert_eq!(at(-78.5, 35.9), pair("", "NC"));
-    assert_eq!(at(-97.5, 32.9), pair("", "TX"), "same street name in another state stays a street of its own");
+    assert_eq!(at(-78.5, 35.9), pair("", "North Carolina"), "a state code is spelled out");
+    assert_eq!(at(-97.5, 32.9), pair("", "Texas"), "same street name in another state stays a street of its own");
     assert_eq!(at(-120.5, 47.4), pair("", "Washington"), "a far road of the same name is not merged into the register's");
-    assert_eq!(at(-77.9928, 35.3849), pair("Goldsboro", ""));
+    assert_eq!(at(-77.9928, 35.3849), pair("Goldsboro", "North Carolina"));
     assert_eq!(at(-77.9, 35.3), pair("Goldsboro", ""), "a lone second level is still the town");
     assert_eq!(at(24.1052, 56.9496), pair("Rīga", ""), "outside the US a lone first level can be the town");
 
