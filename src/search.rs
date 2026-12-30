@@ -1225,13 +1225,31 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
     }
     let mode = text::PostcodeMode::of(&s.meta.cc, &p.q);
     let parsed = parse_of(&p.q, mode);
-    let num = parsed.nums.first().filter(|n| n.1 > 0)?;
-    // (a number at the end may still be typed)
-    if parsed.nums.len() == 1 && norm_num(&p.q).ends_with(num.0.as_str()) {
-        return None;
-    }
     let mut buf = String::new();
     let words = text::words(s.strs().get(street.name, &mut buf), s.effective_langs());
+    // A postcode is no house: a long number beside other words than the street's ("Great South Road, 1061 Penrose"), or
+    // the postcode of an answer unless the street follows it ("1061 Great South Road").
+    let is_postcode = |n: &(String, usize)| {
+        let of_answer = |h: &Hit| {
+            let pc = s.ent(h.ent).postcode;
+            pc != NONE && s.str(pc).is_some_and(|pc| text::norm_postcode(&pc) == n.0)
+        };
+        let seg = p.q.split([',', ';']).find_map(|seg| {
+            let at = seg.split_whitespace().position(|w| norm_num(w) == n.0)?;
+            Some((at, text::words(seg, s.effective_langs())))
+        });
+        n.1 >= 4
+            && seg.is_some_and(|(at, seg)| {
+                let beside_street = seg.iter().any(|w| words.contains(w));
+                (!beside_street && seg.len() > 1) || (!(beside_street && at == 0) && hits.iter().any(of_answer))
+            })
+    };
+    let first = parsed.nums.iter().position(|n| n.1 > 0 && !is_postcode(n))?;
+    let num = &parsed.nums[first];
+    // (a number at the end may still be typed)
+    if first + 1 == parsed.nums.len() && norm_num(&p.q).ends_with(num.0.as_str()) {
+        return None;
+    }
     let words: Vec<&str> = words.iter().take(MAX_WORDS).map(String::as_str).collect();
     // ("Highway 101": the number is the street's name)
     if words.is_empty() || words.contains(&num.0.as_str()) {
@@ -1272,8 +1290,8 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
     let q = Query { q: p.q.clone(), limit: 20, bbox: Some(area), filter: p.filter.clone(), ..Default::default() };
     // the number as the map may have it: of two words ("825 303"), which `run` reads in the United States only, or with
     // its unit ("40/4")
-    let second = parsed.nums.get(1).filter(|n| mode == text::PostcodeMode::Us && (1..=4).contains(&n.1));
-    let nums = &parsed.nums[..1 + usize::from(second.is_some())];
+    let second = parsed.nums.get(first + 1).filter(|n| mode == text::PostcodeMode::Us && (1..=4).contains(&n.1));
+    let nums = &parsed.nums[first..first + 1 + usize::from(second.is_some())];
     let two_words = second.map(|n| format!("{}{}", num.0, n.0));
     let with_unit = parsed.unit.as_ref().map(|u| norm_num(&u.1));
     let asked_for = |n: &str| [Some(&num.0), two_words.as_ref(), with_unit.as_ref()].into_iter().flatten().any(|q| eq_norm_num(n, q));
