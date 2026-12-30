@@ -1144,7 +1144,7 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
         return None;
     }
     let mut buf = String::new();
-    let words = words_of(s.strs().get(street.name, &mut buf), s.effective_langs());
+    let words = text::words(s.strs().get(street.name, &mut buf), s.effective_langs());
     let words: Vec<&str> = words.iter().take(MAX_WORDS).map(String::as_str).collect();
     // ("Highway 101": the number is the street's name)
     if words.is_empty() || words.contains(&num.0.as_str()) {
@@ -1160,16 +1160,13 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
     };
     // its pieces in the town: where each lies (west, north, east, south), and whether it begins at a low number
     let city = |e: &Ent<'_>| if e.adm == NONE { NONE } else { s.adm(e.adm).city };
-    let own = hits.iter().map(|h| s.ent(h.ent)).filter(|e| e.kind == 1 && e.name == street.name && city(e) == city(&street));
+    let own = hits.iter().filter(|h| s.ent_name(h.ent) == street.name).map(|h| s.ent(h.ent)).filter(|e| e.kind == 1 && city(e) == city(&street));
     let own: Vec<([i32; 4], bool)> = own.map(|e| (e.ext.unwrap_or([e.x, e.y, e.x, e.y]), first_num(&e) < NUMBERED_ON)).collect();
-    let around = |b: [i32; 4]| {
-        let (w, n, e, so) = (f64::from(b[0]) / UNIT, f64::from(b[1]) / UNIT, f64::from(b[2]) / UNIT, f64::from(b[3]) / UNIT);
-        let dy = NEXT_TOWN / 110_540.0;
-        let dx = dy / n.abs().max(so.abs()).to_radians().cos().max(0.1);
-        [w - dx, so - dy, e + dx, n + dy]
-    };
     let all = own.iter().map(|o| o.0).reduce(|a, b| [a[0].min(b[0]), a[1].max(b[1]), a[2].max(b[2]), a[3].min(b[3])])?;
-    let mut area = around(all);
+    let [w, n, e, so] = all.map(|v| f64::from(v) / UNIT);
+    let dy = NEXT_TOWN / 110_540.0;
+    let dx = dy / n.abs().max(so.abs()).to_radians().cos().max(0.1);
+    let mut area = [w - dx, so - dy, e + dx, n + dy];
     if let Some(b) = p.bbox {
         area = [area[0].max(b[0]), area[1].max(b[1]), area[2].min(b[2]), area[3].min(b[3])];
     }
@@ -1184,9 +1181,9 @@ fn house_in_next_town(s: &Shard, shard: u16, p: &Query, hits: &[Hit]) -> Option<
         metres(h.x as f64 / UNIT, h.y as f64 / UNIT, near.0 as f64 / UNIT, near.1 as f64 / UNIT)
     };
     let mut best: Option<(f64, Hit)> = None;
-    for h in found.iter().filter(|h| h.num != NONE) {
+    for h in found.iter().filter(|h| h.num != NONE && s.ent_name(h.ent) == street.name) {
         let e = s.ent(h.ent);
-        if e.name != street.name || !s.num(&e, h.num).is_some_and(|n| eq_norm_num(&n.0, &num.0)) {
+        if !s.num(&e, h.num).is_some_and(|n| eq_norm_num(&n.0, &num.0)) {
             continue;
         }
         let from_one = first_num(&e) < NUMBERED_ON;
