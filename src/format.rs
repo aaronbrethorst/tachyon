@@ -2483,16 +2483,22 @@ impl<'a> GridView<'a> {
         let Ok(i) = self.keys.binary_search(&key) else { return };
         self.walk_bucket(i, &mut each);
     }
-    /// The buckets of the non-empty cells of column `cx` with `cy` in `[cy0, cy1]`, and their size in bytes.
-    fn col_buckets(&self, cx: i32, cy0: i32, cy1: i32) -> (std::ops::Range<usize>, usize) {
+    /// Column `cx` with `cy` in `[cy0, cy1]`: the first of its buckets, the key of its last cell and how many cells it has.
+    #[inline]
+    fn col_start(&self, cx: i32, cy0: i32, cy1: i32) -> Option<(usize, u32, usize)> {
         let cx = cx - self.ox;
         let (y0, y1) = ((cy0 - self.oy).max(0), (cy1 - self.oy).min(65535));
         if !(0..65536).contains(&cx) || y0 > y1 {
-            return (0..0, 0);
+            return None;
         }
-        let (lo_key, hi_key) = ((cx as u32) << 16 | y0 as u32, (cx as u32) << 16 | y1 as u32);
-        let lo = self.keys.partition_point(|&k| k < lo_key);
-        let hi = lo + self.keys[lo..].partition_point(|&k| k <= hi_key);
+        let lo_key = (cx as u32) << 16 | y0 as u32;
+        let hi_key = (cx as u32) << 16 | y1 as u32;
+        Some((self.keys.partition_point(|&k| k < lo_key), hi_key, (y1 - y0) as usize + 1))
+    }
+    /// The buckets of the non-empty cells of column `cx` with `cy` in `[cy0, cy1]`, and their size in bytes.
+    fn col_buckets(&self, cx: i32, cy0: i32, cy1: i32) -> (std::ops::Range<usize>, usize) {
+        let Some((lo, hi_key, cells)) = self.col_start(cx, cy0, cy1) else { return (0..0, 0) };
+        let hi = lo + self.keys[lo..self.keys.len().min(lo + cells)].partition_point(|&k| k <= hi_key);
         let bytes = match (self.off.get(lo), self.off.get(hi)) {
             (Some(&a), Some(&b)) => b.saturating_sub(a) as usize,
             _ => 0,
@@ -2516,18 +2522,7 @@ impl<'a> GridView<'a> {
     /// instead of one per cell because `GridKeys` is sorted by `(cx << 16) | cy`.
     #[inline]
     pub fn col_range(&self, cx: i32, cy0: i32, cy1: i32, mut each: impl FnMut(u32)) {
-        let cx = cx - self.ox;
-        if !(0..65536).contains(&cx) {
-            return;
-        }
-        let y0 = (cy0 - self.oy).max(0);
-        let y1 = (cy1 - self.oy).min(65535);
-        if y0 > y1 {
-            return;
-        }
-        let lo_key = (cx as u32) << 16 | y0 as u32;
-        let hi_key = (cx as u32) << 16 | y1 as u32;
-        let mut i = self.keys.partition_point(|&k| k < lo_key);
+        let Some((mut i, hi_key, _)) = self.col_start(cx, cy0, cy1) else { return };
         while i < self.keys.len() && self.keys[i] <= hi_key {
             self.walk_bucket(i, &mut each);
             i += 1;

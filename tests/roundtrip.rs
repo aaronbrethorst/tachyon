@@ -7859,6 +7859,20 @@ fn bbox_finds_common_words_far_from_the_center() {
             ..Default::default()
         });
     }
+    // a street that begins in the wide view below, most of it is east of it
+    for i in 0..30u32 {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            street: "Noble Street".into(),
+            housenumber: (700 + 2 * i).to_string(),
+            city: "Yakima".into(),
+            state: "Washington".into(),
+            cc: "us".into(),
+            lon: -120.502 + f64::from(i) * 0.002,
+            lat: 46.60,
+            ..Default::default()
+        });
+    }
     b.finish(&dir.join("us.idx"), "test").unwrap();
     let w = World::open(&dir).unwrap();
     let bbox = Some([-123.18, 45.12, -122.18, 45.92]);
@@ -7879,6 +7893,10 @@ fn bbox_finds_common_words_far_from_the_center() {
         assert_eq!(f["properties"]["housenumber"].as_str(), Some("15510"), "center {at:?}: {v}");
         assert_eq!(f["geometry"]["coordinates"][0].as_f64(), Some(-122.30), "center {at:?}: {v}");
     }
+    // a view too wide to be walked cell by cell: the street's middle is outside of it, the house is not
+    let p = Query { q: "700 Noble St".into(), limit: 5, typos: true, bbox: Some([-127.0, 45.0, -120.5, 47.0]), ..Default::default() };
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&w.search(&p), "")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("700"), "{v}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
