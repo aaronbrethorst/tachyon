@@ -7750,3 +7750,117 @@ fn rural_streets_without_city_or_postcode_do_not_merge_country_wide() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A house of a street whose words are all common, near the edge of a map view of a degree: the view's `bbox` reaches
+/// further than the cells next to its centre.
+#[test]
+fn bbox_finds_common_words_far_from_the_center() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-bbox-far", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("us", text::country_langs("us"));
+    // "noble" is common as a county, "st" as the beginning of many words
+    for i in 0..17_000u32 {
+        let name: Vec<String> = (0..10).map(|k| format!("St{}", (i * 7 + k * 131) % 1_000 + 1_000)).collect();
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "shop".into(),
+            value: "yes".into(),
+            names: vec![name.join(" ")],
+            city: "Caldwell".into(),
+            county: "Noble".into(),
+            state: "Ohio".into(),
+            cc: "us".into(),
+            importance: 0.2,
+            lon: -81.5 + f64::from(i % 100) * 0.001,
+            lat: 39.7 + f64::from(i / 100) * 0.001,
+            ..Default::default()
+        });
+    }
+    // (street, longitude): in the middle of the view, at its edge and outside of it
+    for (street, lon) in [("Noble Road", -122.68), ("Noble Street", -122.30), ("Noble Street", -122.10)] {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::House,
+            street: street.into(),
+            housenumber: "15510".into(),
+            city: "Vancouver".into(),
+            state: "Washington".into(),
+            cc: "us".into(),
+            lon,
+            lat: 45.70,
+            ..Default::default()
+        });
+    }
+    b.finish(&dir.join("us.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let bbox = Some([-123.18, 45.12, -122.18, 45.92]);
+    for at in [Some((-122.68, 45.52)), None] {
+        let p = Query {
+            q: "15510 Noble St".into(),
+            limit: 5,
+            typos: true,
+            bbox,
+            lon: at.map(|a| a.0),
+            lat: at.map(|a| a.1),
+            ..Default::default()
+        };
+        let hits = w.search(&p);
+        let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+        let f = &v["features"][0];
+        assert_eq!(f["properties"]["street"].as_str(), Some("Noble Street"), "center {at:?}: {v}");
+        assert_eq!(f["properties"]["housenumber"].as_str(), Some("15510"), "center {at:?}: {v}");
+        assert_eq!(f["geometry"]["coordinates"][0].as_f64(), Some(-122.30), "center {at:?}: {v}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same for a word of more entries than a search holds as a set ("Main Street"): the house is among the least
+/// important of them.
+#[test]
+fn bbox_finds_the_least_important_of_a_very_common_word() {
+    let dir = std::env::temp_dir().join(format!("tachyon-test-{}-bbox-main", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut b = Builder::new("us", text::country_langs("us"));
+    for i in 0..61_000u32 {
+        b.add(&tachyon::build::Place {
+            kind: tachyon::build::Kind::Poi,
+            key: "shop".into(),
+            value: "yes".into(),
+            names: vec!["Main Store".into()],
+            city: "Ottumwa".into(),
+            state: "Iowa".into(),
+            cc: "us".into(),
+            importance: 0.2,
+            lon: -92.4 + f64::from(i % 300) * 0.001,
+            lat: 41.0 + f64::from(i / 300) * 0.001,
+            ..Default::default()
+        });
+    }
+    b.add(&tachyon::build::Place {
+        kind: tachyon::build::Kind::House,
+        street: "Main Street".into(),
+        housenumber: "21029".into(),
+        city: "Sammamish".into(),
+        state: "Washington".into(),
+        cc: "us".into(),
+        lon: -122.05,
+        lat: 47.62,
+        ..Default::default()
+    });
+    b.finish(&dir.join("us.idx"), "test").unwrap();
+    let w = World::open(&dir).unwrap();
+    let p = Query {
+        q: "21029 Main Street".into(),
+        limit: 5,
+        typos: true,
+        bbox: Some([-122.83, 47.21, -121.83, 48.01]),
+        lon: Some(-122.33),
+        lat: Some(47.61),
+        ..Default::default()
+    };
+    let hits = w.search(&p);
+    let v: serde_json::Value = serde_json::from_str(&w.photon_json(&hits, "")).unwrap();
+    assert_eq!(v["features"][0]["properties"]["housenumber"].as_str(), Some("21029"), "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

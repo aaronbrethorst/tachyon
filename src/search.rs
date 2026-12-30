@@ -38,6 +38,13 @@ const WALK_BYTES: usize = 400_000;
 const SMALL_PLACE: usize = 6_000;
 /// How many entries a query looks at, at most: the most important ones, and those around the centre of the map.
 const MAX_CANDIDATES: usize = 6_000;
+/// A bounding box wider than this many cells is not walked: the entries of a word are looked up instead.
+const MAX_BOX_COLS: i32 = 512;
+/// The posting lists of a word that is met with every cell of a bounding box take at most this many bytes: of a word
+/// of an address, and of any other. What takes more is a few letters still being typed, or a kind of street.
+const MAX_BOX_WORD: [usize; 2] = [512 * 1024, 64 * 1024];
+/// Looking up where an entry lies takes about as long as reading this many bytes of cells.
+const LOOK_BYTES: usize = 48;
 /// How much a word counts that names the county, state or country an object or a street lies in (a town or a
 /// part of a town: 0.7): "Kirchengasse 4, Bruck an der Leitha" is the street in the town, not in its county.
 const FAR_ROLE: f32 = 0.4;
@@ -216,6 +223,27 @@ impl IdSet {
         self.slot(id).1
     }
 }
+/// The entries of a word of any length, one bit an entry: a cell of the grid is met with it at one load an entry.
+/// Emptied by walking the word again, so its size (2 MB for the United States) is not paid for by every query.
+struct Bits(Vec<u64>);
+impl Bits {
+    #[inline(always)]
+    fn add(&mut self, id: u32) {
+        if let Some(w) = self.0.get_mut(id as usize >> 6) {
+            *w |= 1 << (id & 63);
+        }
+    }
+    #[inline(always)]
+    fn clear(&mut self, id: u32) {
+        if let Some(w) = self.0.get_mut(id as usize >> 6) {
+            *w = 0;
+        }
+    }
+    #[inline(always)]
+    fn has(&self, id: u32) -> bool {
+        self.0.get(id as usize >> 6).is_some_and(|w| w >> (id & 63) & 1 != 0)
+    }
+}
 const ADM_CACHE: usize = 512;
 #[derive(Clone, Copy)]
 struct AdmMeta {
@@ -294,6 +322,7 @@ type PostcodeMap = std::collections::HashMap<u32, String, std::hash::BuildHasher
 struct Scratch {
     marks: Marks,
     set: IdSet,
+    bits: Bits,
     cands: Vec<u32>,
     near: Vec<u32>,
     /// (hit, name, kind, class tier)
@@ -308,6 +337,7 @@ impl Scratch {
         Scratch {
             marks: Marks::new(),
             set: IdSet::new(),
+            bits: Bits(Vec::new()),
             cands: Vec::with_capacity(2048),
             near: Vec::with_capacity(512),
             hits: Vec::with_capacity(256),
@@ -651,37 +681,74 @@ fn around_mega(
     });
 }
 
-/// Entries inside a bounding box: for boxes up to 256 grid cells, walk the cells directly and match
-/// against `set` (or accept cell entries up to a cap if `set` overflowed on a tiny box); for larger
-/// boxes, fall back to `around` at the map centre or box centre.
-fn in_bbox(s: &Shard, b: [f64; 4], center: Option<(f64, f64)>, set: &IdSet, complete: bool, cands: &mut Vec<u32>) {
-    let x0 = ((b[0] * UNIT).floor() as i32).div_euclid(CELL);
-    let x1 = ((b[2] * UNIT).ceil() as i32).div_euclid(CELL);
-    let y0 = ((b[1] * UNIT).floor() as i32).div_euclid(CELL);
-    let y1 = ((b[3] * UNIT).ceil() as i32).div_euclid(CELL);
-    let nx = (x1 - x0 + 1).max(0) as u64;
-    let ny = (y1 - y0 + 1).max(0) as u64;
-    let cells = nx.saturating_mul(ny);
-    if cells > 256 {
-        let (lon, lat) = center.unwrap_or(((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5));
+/// Entries of `ex` inside a bounding box. All of them count: the word is met with every cell of the box or, when that
+/// is less work, each of its entries is looked up. When more than `MAX_CANDIDATES` lie in the box, those nearest to
+/// its centre (or the map's) are taken. A word whose lists take more than `max_word` is only looked for around the
+/// centre, by its most important entries (`set`), unless the box is small.
+#[allow(clippy::too_many_arguments)]
+fn in_bbox(
+    s: &Shard,
+    b: [f64; 4],
+    center: Option<(f64, f64)>,
+    post_off: &[u32],
+    post_data: &[u8],
+    ex: &Ex,
+    set: &IdSet,
+    bits: &mut Bits,
+    max_word: usize,
+    cands: &mut Vec<u32>,
+) {
+    let cell = |v: f64| (v as i32).div_euclid(CELL);
+    let (cx, cy) = ([cell((b[0] * UNIT).floor()), cell((b[2] * UNIT).ceil())], [cell((b[1] * UNIT).floor()), cell((b[3] * UNIT).ceil())]);
+    let (lon, lat) = center.unwrap_or(((b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5));
+    if ex.bytes > max_word && i64::from(cx[1] - cx[0] + 1) * i64::from(cy[1] - cy[0] + 1) > 256 {
         around(s, lon, lat, set, 300, cands);
         return;
     }
-    let scan_all = !complete && cells <= 9;
-    let cap = if scan_all { 4000 } else { 1000 };
+    // (squared distance in cells, entry)
+    let (mx, my) = (cell(lon * UNIT), cell(lat * UNIT));
+    let kx = lat.to_radians().cos();
+    let far = |x: i32, y: i32| ((f64::from(x - mx) * kx).powi(2) + f64::from(y - my).powi(2)) as f32;
+    let mut found: Vec<(f32, u32)> = Vec::new();
     let grid = s.grid_view();
-    let mut found = 0usize;
-    for cx in x0..=x1 {
-        grid.col_range(cx, y0, y1, |id| {
-            if found < cap && (scan_all || set.has(id)) {
-                cands.push(id);
-                found += 1;
+    // (a posting takes a byte or two, as does an entry of a cell; a look at an entry costs as much as `LOOK_BYTES`)
+    let wide = cx[1] - cx[0] > MAX_BOX_COLS;
+    if wide || ex.bytes * LOOK_BYTES < grid.box_bytes(cx, cy) {
+        let hot = s.hot_view();
+        let mut looked = 0usize;
+        walk_names(post_off, post_data, ex, |id| {
+            let e = match &hot {
+                Some(h) => h.ent_hot(id, None).0,
+                None => s.ent(id),
+            };
+            let (x, y) = (e.x.div_euclid(CELL), e.y.div_euclid(CELL));
+            if x >= cx[0] && x <= cx[1] && y >= cy[0] && y <= cy[1] {
+                found.push((far(x, y), id));
+            }
+            looked += 1;
+            looked < SET_IDS
+        });
+    } else {
+        bits.0.resize((s.n_ents as usize).div_ceil(64).max(bits.0.len()), 0);
+        walk_names(post_off, post_data, ex, |id| {
+            bits.add(id);
+            true
+        });
+        grid.walk_box(cx, cy, |id, x, y| {
+            if bits.has(id) {
+                found.push((far(x, y), id));
             }
         });
-        if found >= cap {
-            return;
-        }
+        walk_names(post_off, post_data, ex, |id| {
+            bits.clear(id);
+            true
+        });
     }
+    if found.len() > MAX_CANDIDATES {
+        found.select_nth_unstable_by(MAX_CANDIDATES, |a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        found.truncate(MAX_CANDIDATES);
+    }
+    cands.extend(found.iter().map(|f| f.1));
 }
 
 pub(crate) fn eq_norm_num(raw: &str, norm: &str) -> bool {
@@ -1704,6 +1771,7 @@ fn run(
     adm_cache.reset();
     let m = &mut sc.marks;
     let set = &mut sc.set;
+    let bits = &mut sc.bits;
     let cands = &mut sc.cands;
     let near = &mut sc.near;
     let hits = &mut sc.hits;
@@ -2042,7 +2110,11 @@ fn run(
                 // or another city never hides an explicitly named outer-borough or remote address)
                 let want_num = !nums.is_empty();
                 if let Some(b) = p.bbox {
-                    in_bbox(s, b, p.lon.zip(p.lat), set, held < SET_IDS, near);
+                    // (the entries of a town named after the comma are gathered below)
+                    let in_town = exp[v].place_bytes <= 2 * COMMON_WALK && v < 32 && after_comma_mask & (1 << v) != 0;
+                    let unfinished = exp[u].range.0 < exp[u].range.1;
+                    let whole = want_num && !unfinished && !in_town;
+                    in_bbox(s, b, p.lon.zip(p.lat), post_off, post_data, &exp[u], set, bits, MAX_BOX_WORD[usize::from(!whole)], near);
                 } else {
                     let near_before = near.len();
                     if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
@@ -2176,7 +2248,7 @@ fn run(
                 held < SET_IDS
             });
             if let Some(b) = p.bbox {
-                in_bbox(s, b, p.lon.zip(p.lat), set, held < SET_IDS, near);
+                in_bbox(s, b, p.lon.zip(p.lat), post_off, post_data, &exp[i], set, bits, MAX_BOX_WORD[1], near);
             } else if let (Some(lon), Some(lat)) = (p.lon, p.lat) {
                 around(s, lon, lat, set, if !nums.is_empty() { 1000 } else { 300 }, near);
             }

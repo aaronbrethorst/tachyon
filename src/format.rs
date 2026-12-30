@@ -2483,6 +2483,35 @@ impl<'a> GridView<'a> {
         let Ok(i) = self.keys.binary_search(&key) else { return };
         self.walk_bucket(i, &mut each);
     }
+    /// The buckets of the non-empty cells of column `cx` with `cy` in `[cy0, cy1]`, and their size in bytes.
+    fn col_buckets(&self, cx: i32, cy0: i32, cy1: i32) -> (std::ops::Range<usize>, usize) {
+        let cx = cx - self.ox;
+        let (y0, y1) = ((cy0 - self.oy).max(0), (cy1 - self.oy).min(65535));
+        if !(0..65536).contains(&cx) || y0 > y1 {
+            return (0..0, 0);
+        }
+        let (lo_key, hi_key) = ((cx as u32) << 16 | y0 as u32, (cx as u32) << 16 | y1 as u32);
+        let lo = self.keys.partition_point(|&k| k < lo_key);
+        let hi = lo + self.keys[lo..].partition_point(|&k| k <= hi_key);
+        let bytes = match (self.off.get(lo), self.off.get(hi)) {
+            (Some(&a), Some(&b)) => b.saturating_sub(a) as usize,
+            _ => 0,
+        };
+        (lo..hi, bytes)
+    }
+    /// How many bytes the cells of the box take: about one or two an entry.
+    pub fn box_bytes(&self, cx: [i32; 2], cy: [i32; 2]) -> usize {
+        (cx[0]..=cx[1]).map(|x| self.col_buckets(x, cy[0], cy[1]).1).sum()
+    }
+    /// The entries of every cell of the box with the cell they are in, column by column.
+    pub fn walk_box(&self, cx: [i32; 2], cy: [i32; 2], mut each: impl FnMut(u32, i32, i32)) {
+        for x in cx[0]..=cx[1] {
+            for i in self.col_buckets(x, cy[0], cy[1]).0 {
+                let y = (self.keys[i] & 0xffff) as i32 + self.oy;
+                self.walk_bucket(i, &mut |id| each(id, x, y));
+            }
+        }
+    }
     /// Entries in all non-empty grid cells of column `cx` with `cy` in `[cy0, cy1]`, using one binary search
     /// instead of one per cell because `GridKeys` is sorted by `(cx << 16) | cy`.
     #[inline]
