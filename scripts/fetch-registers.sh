@@ -471,6 +471,8 @@ fetch_overture() {
   #   Stadfangaskra   HMS Iceland, guidelines on the reuse of public information (attribution)
   #   li/countrywide  swisstopo official directory of building addresses, open data terms (attribution)
   #   mx/countrywide  INEGI, terms of free use (https://www.inegi.org.mx/contenidos/inegi/doc/terminos_info.pdf, attribution)
+  #   au/countrywide  Geoscape G-NAF, Open G-NAF EULA (attribution; not for generating addresses to send mail to unless
+  #                   each is verified by another source)
   #   ca/countrywide  Statistics Canada National Address Register, Statistics Canada Open Licence (attribution)
   #   uy/*/regionwide IDE Uruguay, open data licence of Uruguay (attribution)
   #   br/*/statewide  IBGE CNEFE, CC0 according to Overture's list
@@ -481,7 +483,7 @@ fetch_overture() {
   #   us/fl/*         Palm Beach and Orange County, public records of Florida like the other counties
   #   ca/yt/province  Government of Yukon, Open Government Licence - Yukon (attribution)
   #   us/mi/oakland, us/ca/los_angeles, us/ny/city_of_new_york  open data terms of the counties and of NYC
-  local open_datasets='(ee|li|rs|mx|ca)/countrywide|Stadfangaskrá|uy/[a-z]{2}/regionwide|br/[a-z]{2}/statewide'
+  local open_datasets='(ee|li|rs|mx|ca|au)/countrywide|Stadfangaskrá|uy/[a-z]{2}/regionwide|br/[a-z]{2}/statewide'
   open_datasets+='|us/(co|ma|mn|or)/statewide|us/fl/(palm_beach|orange)|ca/yt/province|us/ms/statewide-(west|east)|us/mi/oakland|us/ca/los_angeles|us/ny/city_of_new_york'
   open_datasets+='|us/ms/(adams|alcorn|chickasaw|choctaw|claiborne|coahoma|covington|desoto|harrison|itawamba|jefferson|jones|lafayette|noxubee|oktibbeha|pearl_river|prentiss|smith|wayne|webster|winston)'
   echo "Exporting Overture Maps Addresses ($release, excluding proprietary licenses) for $ccs to per-country $OUT/<cc>.ndjson.zst..."

@@ -58,13 +58,14 @@ bash scripts/fetch-registers.sh registers overture:PT,IT,ES,FI
 bash scripts/fetch-registers.sh registers overture:all
 ```
 
-Each requested country is written to `registers/<cc>.ndjson.zst` in a single DuckDB S3 scan so `--register-dir` matches each file directly to its country shard.
+Each requested country is written to `registers/<cc>.ndjson.zst` in a single DuckDB S3 scan so `--register-dir` matches each file directly to its country shard. New Caledonia (`nc`) and French Polynesia (`pf`) belong to the French shard, as in OpenStreetMap: build `fr` with their files in the register directory.
 
 Overture labels some openly published registers `LicenseRef-Proprietary`. The export keeps these by dataset name:
 
 | Dataset | Publisher | Terms |
 | --- | --- | --- |
 | `ee/countrywide` | Estonian Land Board | CC0 |
+| `au/countrywide` | Geoscape Australia (G-NAF) | Open G-NAF EULA (https://data.gov.au), attribution; the addresses may not be used to send mail unless each is verified by another source |
 | `li/countrywide` | swisstopo | [open data terms](https://www.swisstopo.admin.ch/ogd-conditions), attribution |
 | `rs/countrywide` | Republički geodetski zavod | [Serbian open data licence](https://data.gov.rs/sr/terms/), attribution |
 | `Stadfangaskrá` | HMS Iceland | guidelines on the reuse of public information, attribution |
@@ -101,7 +102,7 @@ A country whose records are all filtered out gets no file, and the script prints
 | **NO** | Kartverket Matrikkelen Adresse | 2.4M | CSV, WGS84 / UTM33N | CC BY 4.0 | https://www.geonorge.no |
 | **US** | USDOT National Address Database (NAD) | 75M+ | CSV, WGS84 | Public Domain / CC0 | https://www.transportation.gov/gis/national-address-database |
 | **CA** | Statistics Canada ODA / National Address Register | 16M | CSV, WGS84 | Open Government Licence Canada | https://www.statcan.gc.ca |
-| **AU** | Geoscape G-NAF | 15.5M | PSV/CSV (`\|`/`,`), GDA94/WGS84 | Open EULA | https://data.gov.au |
+| **AU** | Geoscape G-NAF | 15.8M | PSV/CSV (`\|`/`,`) or Overture, GDA94/WGS84 | Open G-NAF EULA (attribution, no unverified mailing) | https://data.gov.au |
 | **NZ** | Toitu Te Whenua LINZ NZ Street Addresses | 2.3M | CSV (WGS84 or WKT `POINT`), NZGD2000 | CC BY 4.0 | https://data.linz.govt.nz |
 | **CZ** | CUZK RUIAN Adresni mista | 2.9M | CSV, S-JTSK `EPSG:5514` / WGS84 | Open Data | https://vdp.cuzk.cz |
 | **PL** | GUGiK PRG (Panstwowy Rejestr Granic) | 8.5M | CSV / GeoJSON, PUWG 1992 `EPSG:2180` / WGS84 | Open Data | https://www.geoportal.gov.pl |

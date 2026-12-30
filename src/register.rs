@@ -63,10 +63,16 @@ impl RegisterSpec {
     /// True if this spec applies to country shard `cc`.
     pub fn matches_cc(&self, cc: &str) -> bool {
         match &self.cc {
-            Some(c) => c == cc,
+            Some(c) => c == cc || belongs_to(c, cc),
             None => true,
         }
     }
+}
+
+/// Whether the shard of `cc` holds the places of `part`, which has an ISO code and an address register of its own:
+/// OpenStreetMap's New Caledonia and French Polynesia are in the French shard.
+fn belongs_to(part: &str, cc: &str) -> bool {
+    cc.eq_ignore_ascii_case("fr") && ["nc", "pf"].iter().any(|p| part.eq_ignore_ascii_case(p))
 }
 
 /// Infers an ISO-3166-1 alpha-2 country code from a filename or directory name like `fr.csv.gz`, `ch_2056.csv`,
@@ -920,6 +926,60 @@ fn names_state_first(cc: &str) -> bool {
     ["au", "br", "ca", "cl", "co", "mx", "us", "uy"].iter().any(|c| cc.eq_ignore_ascii_case(c))
 }
 
+/// A commune of New Caledonia as the map writes it; its address register has neither accents nor hyphens.
+fn nc_commune(city: &str) -> Option<&'static str> {
+    Some(match city {
+        "NOUMEA" => "Nouméa",
+        "DUMBEA" => "Dumbéa",
+        "PAITA" => "Païta",
+        "MONTDORE" => "Mont-Dore",
+        "KONE" => "Koné",
+        "KAALAGOMEN" => "Kaala-Gomen",
+        _ => return None,
+    })
+}
+
+/// "THE ESPLANADE", "O'CONNOR STREET", "MCDONALD PARK ROAD", "Rue des Frères TERRASSON" as a map writes them: a word of
+/// two and more letters that stands in capitals keeps only its first one. Roman numerals and words with a digit stay.
+fn without_capitals(name: &str) -> String {
+    const SMALL: &[&str] = &["and", "at", "au", "aux", "de", "des", "du", "en", "et", "la", "le", "les", "of", "on", "sur", "the", "à"];
+    let mut out = String::with_capacity(name.len());
+    let mut start = 0;
+    let flush = |out: &mut String, w: &str, after: Option<char>| {
+        let shouted = w.chars().nth(1).is_some() && w.chars().all(char::is_uppercase);
+        let possessive =
+            matches!(w, "S" | "T") && out.strip_suffix(['\'', '’']).is_some_and(|r| !r.is_empty() && !r.ends_with([' ', '\'', '’']));
+        let elided = matches!(w, "D" | "L") && matches!(after, Some('\'' | '’'));
+        if possessive || (elided && !out.is_empty()) {
+            out.push_str(&w.to_lowercase());
+        } else if !shouted || w.chars().all(|c| matches!(c, 'I' | 'V' | 'X')) {
+            out.push_str(w);
+        } else {
+            let low = w.to_lowercase();
+            if !out.is_empty() && SMALL.contains(&low.as_str()) {
+                out.push_str(&low);
+                return;
+            }
+            let scottish = low.strip_prefix("mc").filter(|r| r.chars().count() > 2);
+            if scottish.is_some() {
+                out.push_str("Mc");
+            }
+            let mut rest = scottish.unwrap_or(&low).chars();
+            out.extend(rest.next().into_iter().flat_map(char::to_uppercase));
+            out.push_str(rest.as_str());
+        }
+    };
+    for (i, c) in name.char_indices() {
+        if !c.is_alphanumeric() {
+            flush(&mut out, &name[start..i], Some(c));
+            out.push(c);
+            start = i + c.len_utf8();
+        }
+    }
+    flush(&mut out, &name[start..], None);
+    out
+}
+
 /// Streams Overture Maps Addresses or OpenAddresses GeoJSON / GeoJSONSeq / NDJSON without building a DOM tree.
 fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io::Result<String> {
     let mut rd = open_reader(path)?;
@@ -941,11 +1001,13 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
         let Some(props) = feat.properties else {
             continue;
         };
+        let mut calm = false;
         // Country filter when the file carries a country field (e.g. Overture Maps multi-country export)
         if let Some(rec_cc) = props.country.as_trimmed() {
-            if !rec_cc.eq_ignore_ascii_case(cc) {
+            if !rec_cc.eq_ignore_ascii_case(cc) && !belongs_to(rec_cc, cc) {
                 continue;
             }
+            calm = ["au", "nc"].iter().any(|c| rec_cc.eq_ignore_ascii_case(c));
         }
         let Some((lon, lat)) = feat.geometry.and_then(|g| g.coordinates.0) else {
             continue;
@@ -982,6 +1044,12 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
                     if last_at > 0 {
                         city = last;
                     }
+                } else if count == 2 && cc.eq_ignore_ascii_case("nz") {
+                    // the town, then its suburb ("Hamilton", "Hillcrest")
+                    city = prev;
+                    if district.is_empty() && last != prev {
+                        district = last;
+                    }
                 } else if count >= 1 {
                     city = last;
                 }
@@ -1007,6 +1075,12 @@ fn stream_ndjson(path: &Path, cc: &str, mut sink: impl FnMut(AddrRow<'_>)) -> io
                 long_street = full;
                 street = &long_street;
             }
+        }
+        let (calm_street, calm_city);
+        if calm {
+            calm_street = without_capitals(street);
+            calm_city = nc_commune(city).map_or_else(|| without_capitals(city), String::from);
+            (street, city) = (&calm_street, &calm_city);
         }
         if datasets.len() < 4 {
             if let Some(ref srcs) = props.sources {
@@ -1626,6 +1700,60 @@ mod tests {
         // date-named streets as signs and OSM write them
         assert_eq!(find("9. mája").numbers.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capitals_of_a_register_become_names() {
+        for (shouted, name) in [
+            ("ELLEN PLACE", "Ellen Place"),
+            ("THE ESPLANADE", "The Esplanade"),
+            ("ST ANDREW'S WAY", "St Andrew's Way"),
+            ("ST ANDREW’S WAY", "St Andrew’s Way"),
+            ("’S GRAVENWEG", "’S Gravenweg"),
+            ("O'CONNOR STREET", "O'Connor Street"),
+            ("O’CONNOR STREET", "O’Connor Street"),
+            ("RUE DE L’ÉGLISE", "Rue de l’Église"),
+            ("MCDONALD PARK ROAD", "McDonald Park Road"),
+            ("AVENUE OF THE ALLIES", "Avenue of the Allies"),
+            ("HENRY VII STREET", "Henry VII Street"),
+            ("Rue des Frères TERRASSON", "Rue des Frères Terrasson"),
+            ("RUE DE L'ÉGLISE", "Rue de l'Église"),
+            ("Avenue du Président J.F. KENNEDY", "Avenue du Président J.F. Kennedy"),
+            ("Old North Road", "Old North Road"),
+        ] {
+            assert_eq!(without_capitals(shouted), name);
+        }
+    }
+
+    #[test]
+    fn registers_of_oceania_name_town_suburb_and_state() {
+        let dir = std::env::temp_dir().join(format!("tachyon-reg-oceania-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let row = |cc: &str, street: &str, number: &str, levels: &str| {
+            format!(
+                "{{\"type\":\"Feature\",\"geometry\":{{\"type\":\"Point\",\"coordinates\":[166.45,-22.27]}},\"properties\":{{\"country\":\"{cc}\",\"street\":\"{street}\",\"number\":\"{number}\",\"postcode\":null,\"address_levels\":{levels}}}}}\n"
+            )
+        };
+        let read_one = |file: &str, cc: &str, text: String| {
+            let p = dir.join(file);
+            std::fs::write(&p, text).unwrap();
+            let mut streets = Vec::new();
+            read(&p, cc, |s| streets.push(s)).unwrap();
+            streets
+        };
+        let au = read_one("au.ndjson", "au", row("AU", "MCKAY STREET", "LOT 4", r#"[{"value":"WA"},{"value":"MOUNT LAWLEY"}]"#));
+        assert_eq!((au[0].names[0].as_str(), au[0].city.as_str()), ("McKay Street", "Mount Lawley"));
+        assert_eq!(au[0].numbers[0].0, "LOT 4");
+        let nz = read_one("nz.ndjson", "nz", row("NZ", "Cambridge Road", "283A", r#"[{"value":"Hamilton"},{"value":"Hillcrest"}]"#));
+        assert_eq!((nz[0].city.as_str(), nz[0].district.as_str()), ("Hamilton", "Hillcrest"));
+        // New Caledonia lies in the French shard
+        let nc = row("NC", "RUE DES BARBOUILLEURS", "18 bis", r#"[{"value":"NOUMEA"}]"#);
+        let fr = read_one("nc.ndjson", "fr", nc.clone());
+        assert_eq!((fr[0].names[0].as_str(), fr[0].city.as_str()), ("Rue des Barbouilleurs", "Nouméa"));
+        assert!(read_one("nc.ndjson", "au", nc).is_empty());
+        let spec = RegisterSpec { cc: Some("nc".into()), path: dir.join("nc.ndjson") };
+        assert!(spec.matches_cc("nc") && spec.matches_cc("fr") && !spec.matches_cc("au"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
